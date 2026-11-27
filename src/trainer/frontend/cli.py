@@ -129,6 +129,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--opacity-reg", type=float,
                         default=RegularizationConfig.opacity_weight)
     parser.add_argument("--scale-reg", type=float, default=RegularizationConfig.scale_weight)
+    parser.add_argument("--needle-reg", type=float, default=RegularizationConfig.needle_weight,
+                        help="1D needle aspect-ratio hinge weight on s_max / s_mid > --needle-ratio "
+                             "(penalizes hairline needles without crushing flat surfels). Default 0 = off.")
+    parser.add_argument("--needle-ratio", type=float, default=RegularizationConfig.needle_ratio,
+                        help="threshold s_max / s_mid above which --needle-reg activates (default 10.0).")
     parser.add_argument("--w-alpha", type=float, default=LossConfig.alpha_weight,
                     help="alpha loss weight; set > 0 for RGBA targets (e.g. 1.0)")
     parser.add_argument("--masks", type=str, default=None,

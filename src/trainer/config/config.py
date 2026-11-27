@@ -61,9 +61,11 @@ class LossConfig:
 
 @dataclass(frozen=True)
 class RegularizationConfig:
-    """Per-primitive opacity/scale regularization weights."""
+    """Per-primitive opacity/scale/needle regularization weights."""
     opacity_weight: float = 0.0
     scale_weight: float = 0.0
+    needle_weight: float = 0.0
+    needle_ratio: float = 10.0
 
 
 @dataclass(frozen=True)

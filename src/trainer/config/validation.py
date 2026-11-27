@@ -79,6 +79,15 @@ def validate_training_config(args: argparse.Namespace, *, n_cams: int, n_train: 
     if blend_weight < 0.0:
         raise ConfigError(
             f"--prune-blend-weight must be >= 0 (0 = off), got {blend_weight}.")
+    for reg_flag, reg_attr in (("--opacity-reg", "opacity_reg"),
+                               ("--scale-reg", "scale_reg"),
+                               ("--needle-reg", "needle_reg")):
+        reg_val = float(getattr(args, reg_attr, 0.0))
+        if not (reg_val >= 0.0 and math.isfinite(reg_val)):
+            raise ConfigError(f"{reg_flag} must be finite and >= 0, got {reg_val}.")
+    needle_ratio = float(getattr(args, "needle_ratio", 10.0))
+    if not (needle_ratio >= 1.0 and math.isfinite(needle_ratio)):
+        raise ConfigError(f"--needle-ratio must be finite and >= 1.0, got {needle_ratio}.")
 
     # Modulo divisors only on the structure-aware path.
     if mode == DensificationMode.STRUCTURE_AWARE:

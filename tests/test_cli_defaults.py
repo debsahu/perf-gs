@@ -61,6 +61,8 @@ EXPECTED_DEFAULTS = {
     "invert_masks": False,
     "opacity_reg": 0.0,
     "scale_reg": 0.0,
+    "needle_reg": 0.0,
+    "needle_ratio": 10.0,
     "w_alpha": 0.0,
     "lambda_ssim": 0.3,
     "max_splats": 2_600_000,

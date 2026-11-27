@@ -258,7 +258,8 @@ class TrainingPipeline:
         self.optimizer = AdamOptimizer(
             commands, kernels, primitive=b.primitive, adam=b.adam, gradients=b.gradients,
             sh=b.sh, cluster_visible=visible, capacity=capacity,
-            width=self.width, height=self.height)
+            width=self.width, height=self.height,
+            regularization=self.regularization_config)
         if self.geometry is not None and self.geometry.image_terms:
             self.optimizer.extra_gradients = tuple(self.geometry.seeds.values())
         self.densify_stats = DensifyStatistics(
@@ -425,8 +426,6 @@ class TrainingPipeline:
                 self.record_loss(contextual)
             with group("backward"):
                 self.record_backward(contextual)
-            with group("regularization"):
-                self.regularizer.record()
             with group("adam"):
                 self.optimizer.step(lrs, contextual.sh_degree)
 

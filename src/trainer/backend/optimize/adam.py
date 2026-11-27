@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 from trainer.backend.compute.gpu import CommandRecorder
@@ -15,6 +16,7 @@ from trainer.backend.memory.buffers import (
     SphericalHarmonicsResources,
 )
 from trainer.common.sh import sh_rest_coeffs
+from trainer.config.config import RegularizationConfig
 
 if TYPE_CHECKING:
     import slangpy as spy
@@ -42,7 +44,8 @@ class AdamOptimizer:
                  primitive: PrimitiveStorage, adam: AdamResources,
                  gradients: GradientResources, sh: SphericalHarmonicsResources | None,
                  cluster_visible: spy.NDBuffer, capacity: int,
-                 width: int, height: int) -> None:
+                 width: int, height: int,
+                 regularization: RegularizationConfig | None = None) -> None:
         self._commands = commands
         self._k = kernels.load(self.KERNELS)
         self._primitive = primitive
@@ -52,6 +55,7 @@ class AdamOptimizer:
         self._cluster_visible = cluster_visible
         self._capacity = capacity
         self._pixels = float(width * height)
+        self.regularization = regularization or RegularizationConfig()
         self.step_count = 0
         # 64-bit gradient seeds kept outside GradientResources (the geometry terms' grad_geom_*): zero_grad clears
         # them with the rest.
@@ -89,6 +93,10 @@ class AdamOptimizer:
                     "bias_correction1": bc1,
                     "bias_correction2": bc2,
                     "step": self.step_count,
+                    "w_opacity": self.regularization.opacity_weight,
+                    "w_scale": self.regularization.scale_weight,
+                    "w_needle": self.regularization.needle_weight,
+                    "log_needle_ratio": math.log(max(self.regularization.needle_ratio, 1.0)),
                 },
                 pixels_per_step=self._pixels)
 

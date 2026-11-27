@@ -57,7 +57,7 @@ def test_pipeline_configuration_is_responsibility_scoped() -> None:
     assert tuple(config.LossConfig.__dataclass_fields__) == (
         "alpha_weight", "ssim_weight", "l2_weight")
     assert tuple(config.RegularizationConfig.__dataclass_fields__) == (
-        "opacity_weight", "scale_weight")
+        "opacity_weight", "scale_weight", "needle_weight", "needle_ratio")
 
 
 def test_fastgs_importance_path_is_absent() -> None:

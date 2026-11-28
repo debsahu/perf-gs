@@ -1162,6 +1162,11 @@ class TrainingLoop:
                     else:
                         probs = (0.50, 0.35, 0.15)
                     scale = float(self.crop_rng.choice(scales, p=probs))
+                elif len(scales) == 2:
+                    span = max(1, (int(self.args.iters or 3500) - self.crop_from))
+                    progress = (context.step_number - self.crop_from) / float(span)
+                    probs = (0.80, 0.20) if progress >= 0.85 else (0.60, 0.40)
+                    scale = float(self.crop_rng.choice(scales, p=probs))
                 else:
                     scale = float(self.crop_rng.choice(scales))
                 if scale > 1.0:

@@ -599,14 +599,15 @@ def test_cli_run_closes_its_targets(path):
         def prepare():
             raise RuntimeError("setup failed")
         app.prepare_training_context = prepare
-        app._run_training_and_post = lambda: None
+        app.run_with_viewer = lambda w: w()
+        app.run_training_and_post = lambda: None
         with pytest.raises(RuntimeError, match="setup failed"):
             TrainingApplication.start_training(app)
     elif path == "training-loop":
         with pytest.raises(RuntimeError, match="boom"):
-            TrainingApplication._run_training_and_post(app)
+            TrainingApplication.run_training_and_post(app)
     else:
-        TrainingApplication._run_training_and_post(app)
+        TrainingApplication.run_training_and_post(app)
     assert closed == [1]
 
 

@@ -555,10 +555,10 @@ def test_a_run_closes_its_priors(path):
     app._close_datasets = lambda: TrainingApplication._close_datasets(app)
     app._train_and_write_artifacts = lambda hold: TrainingApplication._train_and_write_artifacts(app, hold)
     if path == "capture":
-        TrainingApplication._run_training_and_post(app)
+        TrainingApplication.run_training_and_post(app)
     else:
         with pytest.raises(RuntimeError, match="boom"):
-            TrainingApplication._run_training_and_post(app)
+            TrainingApplication.run_training_and_post(app)
     assert closed == ["priors"]
 
 

@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -196,10 +198,15 @@ class TrainingApplication:
     def prepare_training_context(self) -> None:
         self.profiling_enabled = apply_profile_session_overrides(self.args)
         self._create_device()
-        self._prepare_scene(self.args.scene)
+        self.prepare_run(self.args.scene)
+
+    def prepare_run(self, scene_dir, prepared=None) -> None:
+        """Prepare scene, pipeline, textures, profiler and services for one run."""
+        self._prepare_scene(scene_dir, prepared)
         self._create_pipeline_for_scene(self._sceneContext)
         self._prepare_textures()
-        self._start_viewer(self.scene_context)
+        if self.viewer is None:
+            self._create_viewer(self._sceneContext)
         self._start_profiler()
         self._create_training_services()
 
@@ -232,7 +239,7 @@ class TrainingApplication:
     def start_training(self) -> None:
         try:
             self.prepare_training_context()
-            self._run_training_and_post()
+            self.run_with_viewer(self.run_training_and_post)
         finally:
             self._close_datasets()
 
@@ -242,6 +249,46 @@ class TrainingApplication:
             self.targets.close()
         if getattr(self, "priors", None) is not None:
             self.priors.close()
+
+    def run_with_viewer(self, work: Callable[[], Any]) -> None:
+        """Run ``work`` inline when headless, or on a worker thread while the viewer owns the main thread."""
+        viewer = self._viewer
+        if not viewer.enabled:
+            work()
+            return
+        failure: list[BaseException] = []
+
+        def run_worker() -> None:
+            try:
+                work()
+            except BaseException as error:
+                failure.append(error)
+            finally:
+                viewer.stop()
+
+        viewer.mark_starting()
+        worker = threading.Thread(target=run_worker, name="perf-gs-worker", daemon=True)
+        worker.start()
+        interrupted = False
+        try:
+            viewer.run()
+        except KeyboardInterrupt:
+            interrupted = True
+            viewer.stop()
+            raise
+        finally:
+            if interrupted:
+                worker.join(timeout=2.0)
+            else:
+                try:
+                    while worker.is_alive():
+                        worker.join(timeout=0.1)
+                except KeyboardInterrupt:
+                    viewer.stop()
+                    worker.join(timeout=2.0)
+                    raise
+        if failure:
+            raise failure[0]
 
 
     def _begin_repeat_run(self) -> None:
@@ -284,11 +331,11 @@ class TrainingApplication:
         self.structure_textures = {}
         self.scene_context = None
         self.config = None              # re-resolved by _prepare_scene
-        self.profiler = None            # already closed by _run_training_and_post
+        self.profiler = None            # already closed by run_training_and_post
 
 
-    def _run_training_and_post(self, *, hold_viewer: bool = True) -> str | None:
-        """Train, then write the run's post-training artifacts.
+    def run_training_and_post(self, *, hold_viewer: bool = True) -> ResultInfo | None:
+        """Train, write post-training artifacts, and publish the completed result.
         ``hold_viewer`` blocks on the viewer window afterwards (CLI); the hub passes False
         because blocking there would freeze its panel."""
         
@@ -298,7 +345,7 @@ class TrainingApplication:
             # Also when training raises or a capture ends it: release the decode pools and their views.
             self._close_datasets()
 
-    def _train_and_write_artifacts(self, hold_viewer: bool) -> str | None:
+    def _train_and_write_artifacts(self, hold_viewer: bool) -> ResultInfo | None:
         # TRAINING LOOP IS HERE
         try:
             result = self.build_training_loop().launch_training_loop()
@@ -350,16 +397,16 @@ class TrainingApplication:
 
         # Every target and prior read is done; release the views before the CLI waits on the window.
         self._close_datasets()
+        stats = viewer.state.snapshot().stats
+        summary = ResultInfo(
+            iterations=result.iterations, target_iterations=self.args.iters,
+            wall_s=result.wall_time_seconds, splats=stats.gaussians,
+            run_dir=str(self.paths.root), stop_reason=result.stop_reason)
+        viewer.state.training_completed(summary)
         if hold_viewer:
-            stats = viewer.state.snapshot().stats
-            viewer.state.training_completed(ResultInfo(
-                iterations=result.iterations, target_iterations=self.args.iters,
-                wall_s=result.wall_time_seconds, splats=stats.gaussians,
-                run_dir=str(self.paths.root), stop_reason=result.stop_reason))
             # Metrics must finish (or be stopped) before the CLI waits for the window to close.
             viewer.hold_after_training(pipeline)
-        # The hub publishes the completed transition and result record once this returns.
-        return result.stop_reason
+        return summary
 
     def _report_memory(self) -> dict:
         """Print and return the run's sort-pair demand, owned GPU bytes and VRAM use."""
@@ -611,7 +658,7 @@ class TrainingApplication:
               f"in {time.time() - started:.1f}s", flush=True)
         return fields
 
-    def _start_viewer(self, scene: SceneContext) -> None:
+    def _create_viewer(self, scene: SceneContext) -> None:
         if not self.args.no_viewer:
             # Dataset cameras let the viewer's picker and C/V keys snap to the exact train/eval poses.
             self.viewer = ViewerSession.create(
@@ -628,7 +675,6 @@ class TrainingApplication:
 
         if self.error_log is not None:
             self.error_log.attach(self.viewer.state)
-        self.viewer.start()
 
     def _start_profiler(self):
         if self.profiling_enabled:
@@ -1480,7 +1526,7 @@ class TrainingLoop:
 
 
 def main() -> None:
-    app = TrainingApplication.from_cli()
+    app: TrainingApplication = TrainingApplication.from_cli()
     with ErrorLog(app.paths.root / "errors.log") as errors:
         app.error_log = errors
         try:

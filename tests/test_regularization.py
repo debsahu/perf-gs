@@ -182,3 +182,29 @@ def test_needle_reg_penalizes_1d_needle_and_spares_flat_surfel(backend: str):
     assert after[0, 4] > before[0, 4]       # s_mid grew
     assert after[0, 5] == before[0, 5]      # s_min untouched
     np.testing.assert_array_equal(after[1, 3:6], before[1, 3:6])  # flat surfel untouched
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_fp32_adam_reg_off_is_noop(backend: str):
+    """Zero opacity/scale/needle reg inside adamStep leaves params unchanged with zero grads."""
+    try:
+        device = create_device(backend=backend)
+    except Exception as exc:
+        pytest.skip(f"backend {backend!r} unavailable: {exc}")
+
+    p = TestPipeline(
+        device=device, width=32, height=32, max_splats=16,
+        regularization_config=RegularizationConfig(
+            opacity_weight=0.0, scale_weight=0.0, needle_weight=0.0),
+        loss_config=LossConfig(ssim_weight=0.0, alpha_weight=0.0),
+    )
+    scene = _scene()
+    p.set_primitive_from_numpy(**scene)
+    n = scene["opacities"].shape[0]
+    before = _read_gaussians(p, n)
+    p.optimizer.zero_grad()
+    p.optimizer.step(AdamLRs(opacity=0.05, scale=0.01), sh_degree=0)
+    device.wait_for_idle()
+    after = _read_gaussians(p, n)
+    np.testing.assert_array_equal(after[:, 10], before[:, 10])
+    np.testing.assert_array_equal(after[:, 3:6], before[:, 3:6])

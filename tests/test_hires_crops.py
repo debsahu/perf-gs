@@ -14,7 +14,7 @@ from trainer.common.sh import sh_rest_coeffs
 from trainer.config.config import AdamLRs, AppearanceConfig, LossConfig, RegularizationConfig
 from trainer.data.colmap import ColmapDataset, ColmapImageEntry
 from trainer.data.dataset import simple_camera
-from trainer.data.hires_crops import HiResCropProvider, crop_camera
+from trainer.data.hires_crops import HiResCropProvider, crop_camera, select_crop_scale
 
 BACKENDS = ["vulkan", "d3d12"]
 
@@ -209,3 +209,59 @@ def test_offcenter_crop_frustum_center_and_jacobian_bounds() -> None:
     assert (cy_tan - 1.3 * tan_fovy) <= bottom_ray <= (cy_tan + 1.3 * tan_fovy)
     assert (cx_tan - 1.3 * tan_fovx) <= ((x0 - cx0) / fx0) <= (cx_tan + 1.3 * tan_fovx)
     assert (cy_tan - 1.3 * tan_fovy) <= ((y0 - cy0) / fy0) <= (cy_tan + 1.3 * tan_fovy)
+
+
+def test_hires_crop_provider_prefers_native_image_dir_and_preserves_alpha(tmp_path) -> None:
+    """Crops read native images/ over images_4/, preserve RGBA alpha when enabled, and close cleanly."""
+    w0, h0 = 64, 64
+    wr, hr = 16, 16
+    ds_dir = tmp_path / "images_4"
+    nat_dir = tmp_path / "images"
+    ds_dir.mkdir()
+    nat_dir.mkdir()
+
+    # Downsampled image is black (RGB=0, A=255); native images/ photo is green (G=210) with A=80.
+    ds_rgba = np.zeros((hr, wr, 4), dtype=np.uint8)
+    ds_rgba[..., 3] = 255
+    cv2.imwrite(str(ds_dir / "view0.png"), cv2.cvtColor(ds_rgba, cv2.COLOR_RGBA2BGRA))
+
+    nat_rgba = np.zeros((h0, w0, 4), dtype=np.uint8)
+    nat_rgba[..., 1] = 210
+    nat_rgba[..., 3] = 80
+    cv2.imwrite(str(nat_dir / "view0.png"), cv2.cvtColor(nat_rgba, cv2.COLOR_RGBA2BGRA))
+
+    nat_cam = simple_camera(w0, h0, eye=(0, 0, 0), target=(0, 0, 3))
+    train_cam = simple_camera(wr, hr, eye=(0, 0, 0), target=(0, 0, 3))
+    ds = ColmapDataset(
+        images=[ColmapImageEntry(image_id=1, image_name="view0.png", camera=train_cam,
+                                 native_size=(w0, h0), native_camera=nat_cam)],
+        image_dir=ds_dir,
+        initial_points={"means": np.zeros((1, 3), np.float32)},
+        native_image_dir=nat_dir,
+    )
+    provider = HiResCropProvider(
+        ds, out_width=wr, out_height=hr, cache_capacity=2, workers=2, load_alpha=True)
+    try:
+        provider.prefetch([0])
+        sampled = provider.sample_crop(0, scale=2.0, rng=np.random.default_rng(0), center_bias=0.5)
+        assert sampled is not None
+        _, rgba = sampled
+        assert rgba.shape == (hr, wr, 4)
+        assert np.all(rgba[..., 1] == 210), "must decode native images/, not downsampled images_4/"
+        assert np.all(rgba[..., 3] == 80), "must preserve RGBA alpha instead of hardcoding 255"
+        provider.prefetch([0])
+    finally:
+        provider.close()
+        provider.close()  # idempotent shutdown without InvalidStateError
+
+
+def test_select_crop_scale_open_ended_stays_active() -> None:
+    """With --iters 0 (open-ended run), crop sampling does not lock into 1x/2x cooldown."""
+    rng = np.random.default_rng(42)
+    draws_3 = [select_crop_scale((1.0, 2.0, 4.0), step=10_000, crop_from=1300, total_iters=0, rng=rng)
+               for _ in range(200)]
+    assert 4.0 in draws_3 and 2.0 in draws_3 and 1.0 in draws_3
+    draws_2 = [select_crop_scale((1.0, 2.0), step=10_000, crop_from=1300, total_iters=0, rng=rng)
+               for _ in range(200)]
+    assert 2.0 in draws_2 and 1.0 in draws_2
+    assert 0.25 < draws_2.count(2.0) / 200.0 < 0.55

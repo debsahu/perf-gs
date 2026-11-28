@@ -7,12 +7,50 @@ from __future__ import annotations
 import threading
 from collections import OrderedDict
 from collections.abc import Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
+from pathlib import Path
 
 import numpy as np
 
-from trainer.data.colmap import ColmapDataset, decode_colmap_image, read_colmap_image_bytes
+from trainer.data.colmap import (
+    ColmapDataset,
+    ColmapImageEntry,
+    decode_colmap_image,
+    read_colmap_image_bytes,
+)
 from trainer.data.dataset import Camera
+
+
+def select_crop_scale(
+    scales: tuple[float, ...],
+    step: int,
+    crop_from: int,
+    total_iters: int,
+    rng: np.random.Generator,
+) -> float:
+    """Pick the virtual-crop zoom scale with bounded 1x/high-res balance across finite or open-ended runs."""
+    if len(scales) == 3:
+        if total_iters > 0:
+            span = max(1, total_iters - crop_from)
+            progress = (step - crop_from) / float(span)
+            if progress >= 0.85:
+                probs = (0.75, 0.25, 0.00)
+            elif progress >= 0.40:
+                probs = (0.45, 0.35, 0.20)
+            else:
+                probs = (0.50, 0.35, 0.15)
+        else:
+            probs = (0.45, 0.35, 0.20)
+        return float(rng.choice(scales, p=probs))
+    if len(scales) == 2:
+        if total_iters > 0:
+            span = max(1, total_iters - crop_from)
+            progress = (step - crop_from) / float(span)
+            probs = (0.80, 0.20) if progress >= 0.85 else (0.60, 0.40)
+        else:
+            probs = (0.60, 0.40)
+        return float(rng.choice(scales, p=probs))
+    return float(rng.choice(scales))
 
 
 def crop_camera(
@@ -59,12 +97,14 @@ class HiResCropProvider:
         out_height: int,
         cache_capacity: int = 4,
         workers: int = 2,
+        load_alpha: bool = False,
     ) -> None:
         self._dataset = dataset
         self.out_width = int(out_width)
         self.out_height = int(out_height)
         self.capacity = max(1, int(cache_capacity))
         self._workers = max(1, int(workers))
+        self._load_alpha = bool(load_alpha)
         self._lock = threading.Lock()
         self._cached: OrderedDict[int, np.ndarray] = OrderedDict()
         self._flight: dict[int, Future] = {}
@@ -72,12 +112,20 @@ class HiResCropProvider:
         self._pool: ThreadPoolExecutor | None = None
         self._closed = False
 
+    def _image_dir(self, entry: ColmapImageEntry) -> Path:
+        native_dir = getattr(self._dataset, "native_image_dir", None)
+        if native_dir is not None and (native_dir / entry.image_name).is_file():
+            return native_dir
+        return self._dataset.image_dir
+
     def _decode_full(self, index: int) -> np.ndarray:
         entry = self._dataset.images[index]
         native_cam = entry.native_camera or entry.camera
         w0, h0 = native_cam.image_size
-        raw = read_colmap_image_bytes(entry, self._dataset.image_dir)
-        return np.ascontiguousarray(decode_colmap_image(raw, entry.image_name, w0, h0, load_alpha=False))
+        img_dir = self._image_dir(entry)
+        raw = read_colmap_image_bytes(entry, img_dir)
+        return np.ascontiguousarray(
+            decode_colmap_image(raw, entry.image_name, w0, h0, load_alpha=self._load_alpha))
 
     def _run_decode(self, index: int, future: Future) -> None:
         try:
@@ -85,19 +133,26 @@ class HiResCropProvider:
         except BaseException as exc:
             with self._lock:
                 self._flight.pop(index, None)
-                if not future.done():
-                    future.set_exception(exc)
+            try:
+                future.set_exception(exc)
+            except InvalidStateError:
+                pass
             return
         with self._lock:
             self._flight.pop(index, None)
-            if self._closed or future.done():
-                if not future.done():
+            if self._closed:
+                try:
                     future.set_exception(RuntimeError("HiResCropProvider closed"))
+                except InvalidStateError:
+                    pass
                 return
             self._cached[index] = rgb
             self._cached.move_to_end(index)
             self._evict()
-            future.set_result(rgb)
+            try:
+                future.set_result(rgb)
+            except InvalidStateError:
+                pass
 
     def _evict(self) -> None:
         unpinned = [i for i in self._cached if i not in self._pinned]
@@ -180,11 +235,14 @@ class HiResCropProvider:
         else:
             y0 = int(rng.integers(0, my + 1))
 
-        rgb = self._get(camera_index)
-        patch = rgb[y0:y0 + ch, x0:x0 + cw]
+        img = self._get(camera_index)
+        patch = img[y0:y0 + ch, x0:x0 + cw]
         if (cw, ch) != (wr, hr):
             patch = cv2.resize(patch, (wr, hr), interpolation=cv2.INTER_AREA)
-        rgba = np.ascontiguousarray(cv2.cvtColor(patch, cv2.COLOR_RGB2RGBA))
+        if patch.ndim == 3 and patch.shape[2] == 4:
+            rgba = np.ascontiguousarray(patch)
+        else:
+            rgba = np.ascontiguousarray(cv2.cvtColor(patch, cv2.COLOR_RGB2RGBA))
         cam = crop_camera(native_cam, x0, y0, cw, ch, wr, hr)
         return cam, rgba
 
@@ -200,7 +258,9 @@ class HiResCropProvider:
             self._cached.clear()
             self._pinned.clear()
         for fut in flight:
-            if not fut.done():
+            try:
                 fut.set_exception(RuntimeError("HiResCropProvider closed"))
+            except InvalidStateError:
+                pass
         if pool is not None:
-            pool.shutdown(wait=False)
+            pool.shutdown(wait=False, cancel_futures=True)

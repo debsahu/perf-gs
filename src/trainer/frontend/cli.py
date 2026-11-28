@@ -127,8 +127,14 @@ def build_parser() -> argparse.ArgumentParser:
     _shared(parser, "prune_blend_from")
     _shared(parser, "reset_every")
     parser.add_argument("--opacity-reg", type=float,
-                        default=RegularizationConfig.opacity_weight)
-    parser.add_argument("--scale-reg", type=float, default=RegularizationConfig.scale_weight)
+                        default=RegularizationConfig.opacity_weight,
+                        help="FP32 per-splat-mean opacity regularization weight applied inside adamStep "
+                             "(breaking change vs earlier int64/per-pixel path: roughly WxH stronger; "
+                             "typical values 0.05-0.25). Default 0 = off.")
+    parser.add_argument("--scale-reg", type=float, default=RegularizationConfig.scale_weight,
+                        help="FP32 per-splat-mean scale regularization weight applied inside adamStep "
+                             "(breaking change vs earlier int64/per-pixel path: roughly WxH stronger). "
+                             "Default 0 = off.")
     parser.add_argument("--needle-reg", type=float, default=RegularizationConfig.needle_weight,
                         help="1D needle aspect-ratio hinge weight on s_max / s_mid > --needle-ratio "
                              "(penalizes hairline needles without crushing flat surfels). Default 0 = off.")

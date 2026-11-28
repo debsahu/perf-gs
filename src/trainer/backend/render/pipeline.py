@@ -229,7 +229,7 @@ class TrainingPipeline:
             num_tiles_y=b.num_tiles_y, capacity=capacity, geometry=self.geometry_forward)
         self.rasterizer.write_checkpoints = not self.viewer_only   # the viewer's checkpoints are a stub
         self.geometry = None
-        self.targets = self.loss = self.backward = self.regularizer = None
+        self.targets = self.loss = self.backward = self._regularizer = None
         self.optimizer = self.densify_stats = self.mip_filter = self.opacity_reset = None
         self.simple_densifier = self.structure_densifier = self.morton = None
         if self.viewer_only:
@@ -252,9 +252,6 @@ class TrainingPipeline:
             scan=self.scan, capacity=capacity, max_sort_pairs=self.max_sort_pairs,
             per_splat=self.use_persplat_backward, per_bucket=self.use_flat_bucket_backward,
             stbn_compacted=self.stbn_config.backward_compacted, geometry=self.geometry)
-        self.regularizer = Regularizer(
-            commands, kernels, primitive=b.primitive, gradients=b.gradients,
-            cluster_visible=visible, config=self.regularization_config, capacity=capacity)
         self.optimizer = AdamOptimizer(
             commands, kernels, primitive=b.primitive, adam=b.adam, gradients=b.gradients,
             sh=b.sh, cluster_visible=visible, capacity=capacity,
@@ -285,6 +282,19 @@ class TrainingPipeline:
         self.morton = MortonReorder(
             commands, kernels, primitive=b.primitive, adam=b.adam, eta=b.eta, sh=b.sh,
             sort=self.sort, scan=self.scan, arena=arena, capacity=capacity)
+
+    @property
+    def regularizer(self) -> Regularizer | None:
+        """Lazily built standalone gradient-buffer regularizer (retained for unit tests; training uses FP32 adamStep)."""
+        if self.viewer_only:
+            return None
+        if self._regularizer is None:
+            b = self.buffers
+            self._regularizer = Regularizer(
+                self.commands, self.kernels, primitive=b.primitive, gradients=b.gradients,
+                cluster_visible=b.raster.cluster_visible, config=self.regularization_config,
+                capacity=self.max_splats)
+        return self._regularizer
 
     @property
     def last_submit_id(self) -> int:

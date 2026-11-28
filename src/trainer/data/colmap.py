@@ -30,6 +30,7 @@ class ColmapDataset:
     initial_points: dict[str, np.ndarray]
     scene_extent: float = 1.0              # bounding sphere radius
     downsample: int = 1
+    native_image_dir: Path | None = None
 
 
 def _quat_wxyz_to_rotmat(q: np.ndarray) -> np.ndarray:
@@ -373,12 +374,15 @@ def load_colmap(
     cam_centroid = cam_positions.mean(axis=0)
     scene_extent = float(np.linalg.norm(cam_positions - cam_centroid, axis=1).max()) * 1.1
 
+    native_img_dir = (scene_dir / "images") if (scene_dir / "images").is_dir() else img_dir
+
     return ColmapDataset(
         images=image_entries,
         image_dir=img_dir,
         initial_points=initial_points,
         scene_extent=scene_extent,
         downsample=downsample,
+        native_image_dir=native_img_dir,
     )
 
 

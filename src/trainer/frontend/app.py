@@ -35,7 +35,7 @@ from trainer.config.config import (
 from trainer.config.config_types import DensificationMode, LearningRateRecipe
 from trainer.config.resolve import RunConfig, shader_specialization
 from trainer.config.validation import parse_crop_scales, validate_training_config
-from trainer.data.hires_crops import HiResCropProvider
+from trainer.data.hires_crops import HiResCropProvider, select_crop_scale
 from trainer.data.parallel import map_ordered
 from trainer.data.targets import CompressedTargetViews, TargetDataset
 from trainer.frontend.cli import parse_args
@@ -471,11 +471,21 @@ class TrainingApplication:
         require_geometry(self.args, self.pipeline, getattr(self, "priors", None))
         strength = getattr(self.args, "lens_strength", None)
         self._pipeline.rasterizer.natural_vignetting = self.args.natural_vignetting if strength is None else strength
-        train_cams = [scene.colmapScene.images[i].camera for i in scene.train_indices]
+        train_entries = [scene.colmapScene.images[i] for i in scene.train_indices]
+        train_cams = [e.camera for e in train_entries]
         crop_scales = parse_crop_scales(getattr(self.args, "crop_scales", "") or "")
         max_scale = max(crop_scales) if crop_scales else 1.0
-        max_focal_cap = float(getattr(self.args, "mip_max_focal", 0.0) or 0.0)
-        eff_scale = max_scale if max_focal_cap > 0.0 else min(max_scale, 2.0)
+        max_native_ratio = max(
+            (min((e.native_camera or e.camera).image_size[0] / float(scene.width),
+                 (e.native_camera or e.camera).image_size[1] / float(scene.height))
+             for e in train_entries),
+            default=1.0,
+        )
+        achievable_max_scale = min(max_scale, max_native_ratio)
+        if achievable_max_scale <= 1.01:
+            achievable_max_scale = 1.0
+        max_focal_cap = float(self._config.raster.mip_max_focal)
+        eff_scale = achievable_max_scale if max_focal_cap > 0.0 else min(achievable_max_scale, 2.0)
         if eff_scale > 1.0 or max_focal_cap > 0.0:
             self._pipeline.mip_filter.set_cameras(
                 train_cams, effective_focal_scale=eff_scale, max_focal_cap=max_focal_cap)
@@ -960,7 +970,9 @@ class TrainingLoop:
         self.crop_scales = parse_crop_scales(getattr(args, "crop_scales", "") or "")
         if any(s > 1.0 for s in self.crop_scales):
             self.crop_provider = HiResCropProvider(
-                scene.colmapScene, scene.width, scene.height, cache_capacity=3, workers=2)
+                scene.colmapScene, scene.width, scene.height,
+                cache_capacity=3, workers=2,
+                load_alpha=bool(getattr(args, "w_alpha", 0.0) > 0.0))
             self.crop_rng = np.random.default_rng(int(getattr(args, "seed", 0)) + 7919)
             self.crop_from = int(getattr(args, "crop_from", 0) or 0)
             self.crop_center_bias = float(getattr(args, "crop_center_bias", 0.5))
@@ -1151,24 +1163,13 @@ class TrainingLoop:
                 and not (context.events.log or context.events.preview)
             )
             if eligible:
-                scales = self.crop_scales
-                if len(scales) == 3:
-                    span = max(1, (int(self.args.iters or 3500) - self.crop_from))
-                    progress = (context.step_number - self.crop_from) / float(span)
-                    if progress >= 0.85:
-                        probs = (0.75, 0.25, 0.00)
-                    elif progress >= 0.40:
-                        probs = (0.45, 0.35, 0.20)
-                    else:
-                        probs = (0.50, 0.35, 0.15)
-                    scale = float(self.crop_rng.choice(scales, p=probs))
-                elif len(scales) == 2:
-                    span = max(1, (int(self.args.iters or 3500) - self.crop_from))
-                    progress = (context.step_number - self.crop_from) / float(span)
-                    probs = (0.80, 0.20) if progress >= 0.85 else (0.60, 0.40)
-                    scale = float(self.crop_rng.choice(scales, p=probs))
-                else:
-                    scale = float(self.crop_rng.choice(scales))
+                scale = select_crop_scale(
+                    self.crop_scales,
+                    context.step_number,
+                    self.crop_from,
+                    int(self.args.iters or 0),
+                    self.crop_rng,
+                )
                 if scale > 1.0:
                     sampled = crop_provider.sample_crop(
                         context.camera_index, scale, self.crop_rng, self.crop_center_bias)
@@ -1206,9 +1207,19 @@ class TrainingLoop:
     def _execute_training_step(self, context: IterationContext) -> None:
         pipeline = self.runtime.pipeline
         cam = self._step_camera if getattr(self, "_step_camera", None) is not None else context.camera_entry.camera
+        contextual = context.iteration_contextual_variables
+        if getattr(self, "_step_camera", None) is not None and contextual.densification_variables is not None:
+            # Magnified crops amplify per-splat pixel grads/blend weights; exclude them from full-frame densify stats.
+            contextual = replace(
+                contextual,
+                densification_variables=replace(
+                    contextual.densification_variables,
+                    track_screen_grad=False,
+                    track_blend_weight=False,
+                ),
+            )
         with self.instrumentation.step(context, pipeline, self.runtime.queue_limiter):
-            pipeline.train_step(cam, lrs=context.learning_rates,
-                                contextual=context.iteration_contextual_variables)
+            pipeline.train_step(cam, lrs=context.learning_rates, contextual=contextual)
         self.runtime.queue_limiter.record(pipeline.last_submit_id)
         if context.step_number % self.args.stream_every == 0:
             self.runtime.viewer.push_snapshot(pipeline)

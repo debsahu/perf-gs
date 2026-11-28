@@ -118,7 +118,8 @@ class AdamOptimizer:
                 rest_floats=rest_floats,
                 active_rest_floats=active_rest,
                 max_splats=self._capacity,
-                step=self.step_count)
+                step=self.step_count,
+                w_sh_rest=self.regularization.sh_rest_weight)
 
     def clear_state(self) -> None:
         """Zero every moment (after a wholesale parameter replacement)."""

@@ -17,6 +17,23 @@ class ConfigError(ValueError):
     """An invalid CLI/config combination, reported before anything is allocated."""
 
 
+def parse_crop_scales(spec: str) -> tuple[float, ...]:
+    """Parse comma-separated zoom scales >= 1.0 (e.g. '1,2,4'), sorted ascending."""
+    text = (spec or "").strip()
+    if not text:
+        return ()
+    scales = []
+    for part in text.split(","):
+        tok = part.strip()
+        if not tok:
+            raise ValueError("empty scale entry")
+        val = float(tok)
+        if not (val >= 1.0 and math.isfinite(val)):
+            raise ValueError(f"each scale must be finite and >= 1.0, got {val}")
+        scales.append(val)
+    return tuple(sorted(set(scales)))
+
+
 # The radix sort's --max-sort-pairs ceiling at the Vulkan-spec minimum dispatch width: 65,535 groups of 2,048 keys.
 # The frontend passes the device's own ceiling (trainer.backend.memory.buffers.max_sort_pairs_limit); this layer
 # imports no backend module, so the default is a literal that tests/test_sort_dispatch_limit.py pins to the backend's.
@@ -81,13 +98,36 @@ def validate_training_config(args: argparse.Namespace, *, n_cams: int, n_train: 
             f"--prune-blend-weight must be >= 0 (0 = off), got {blend_weight}.")
     for reg_flag, reg_attr in (("--opacity-reg", "opacity_reg"),
                                ("--scale-reg", "scale_reg"),
-                               ("--needle-reg", "needle_reg")):
+                               ("--needle-reg", "needle_reg"),
+                               ("--sh-rest-reg", "sh_rest_reg")):
         reg_val = float(getattr(args, reg_attr, 0.0))
         if not (reg_val >= 0.0 and math.isfinite(reg_val)):
             raise ConfigError(f"{reg_flag} must be finite and >= 0, got {reg_val}.")
     needle_ratio = float(getattr(args, "needle_ratio", 10.0))
     if not (needle_ratio >= 1.0 and math.isfinite(needle_ratio)):
         raise ConfigError(f"--needle-ratio must be finite and >= 1.0, got {needle_ratio}.")
+    mip_max_focal = float(getattr(args, "mip_max_focal", 0.0))
+    if not (mip_max_focal >= 0.0 and math.isfinite(mip_max_focal)):
+        raise ConfigError(f"--mip-max-focal must be finite and >= 0, got {mip_max_focal}.")
+    crop_from = int(getattr(args, "crop_from", 0) or 0)
+    if crop_from < 0:
+        raise ConfigError(f"--crop-from must be >= 0, got {crop_from}.")
+    crop_bias = float(getattr(args, "crop_center_bias", 0.5))
+    if not (0.0 <= crop_bias <= 1.0 and math.isfinite(crop_bias)):
+        raise ConfigError(f"--crop-center-bias must be in [0, 1], got {crop_bias}.")
+    final_prune = float(getattr(args, "final_prune_opacity", 0.0) or 0.0)
+    if not (0.0 <= final_prune < 1.0 and math.isfinite(final_prune)):
+        raise ConfigError(f"--final-prune-opacity must be in [0, 1), got {final_prune}.")
+    crop_spec = str(getattr(args, "crop_scales", "") or "")
+    try:
+        crop_scales = parse_crop_scales(crop_spec)
+    except ValueError as exc:
+        raise ConfigError(f"--crop-scales invalid ({crop_spec!r}): {exc}") from exc
+    if any(s > 1.0 for s in crop_scales):
+        if masks:
+            raise ConfigError("--crop-scales > 1 is not supported with --masks.")
+        if getattr(args, "depth_dir", None) or getattr(args, "normal_dir", None):
+            raise ConfigError("--crop-scales > 1 is not supported with --depth-dir or --normal-dir.")
 
     # Modulo divisors only on the structure-aware path.
     if mode == DensificationMode.STRUCTURE_AWARE:

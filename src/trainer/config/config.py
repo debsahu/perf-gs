@@ -21,6 +21,7 @@ class RasterConfig:
     cluster_cull: bool = True
     mip_enabled: bool = False
     kernel_size: float = 0.3
+    mip_max_focal: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -61,11 +62,12 @@ class LossConfig:
 
 @dataclass(frozen=True)
 class RegularizationConfig:
-    """Per-primitive opacity/scale/needle regularization weights."""
+    """Per-primitive opacity/scale/needle/SH regularization weights."""
     opacity_weight: float = 0.0
     scale_weight: float = 0.0
     needle_weight: float = 0.0
     needle_ratio: float = 10.0
+    sh_rest_weight: float = 0.0
 
 
 @dataclass(frozen=True)

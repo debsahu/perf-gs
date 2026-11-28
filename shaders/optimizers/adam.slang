@@ -204,13 +204,15 @@ void adamStepRest(
     uniform uint rest_floats,
     uniform uint active_rest_floats,
     uniform uint max_splats,
-    uniform uint step)
+    uniform uint step,
+    uniform float w_sh_rest)
 {
     uint idx = dtid.x;
     if (idx >= num_gaussians_counter[0]) return;
     if (cluster_visible[idx / CLUSTER_SIZE] == 0u) return;
 
     float inv_pixels = 1.0 / max(pixels_per_step, 1.0);
+    float inv_n = 1.0 / float(max(num_gaussians_counter[0], 1u));
     uint rng = adamRoundingSeed(idx, step);
     uint active = min(active_rest_floats, rest_floats);
     uint fu = halfFeatUints(active);     // only the active coeff uints
@@ -226,12 +228,15 @@ void adamStepRest(
         {
             uint s = u * 2u + lane;
             if (s >= active) break;
+            float p_val = (lane == 0u) ? p_pair.x : p_pair.y;
             float g = ((lane == 0u) ? g_pair.x : g_pair.y) * inv_pixels;
             if (isnan(g) || isinf(g)) continue;
+            if (w_sh_rest > 0.0)
+                g += w_sh_rest * p_val * inv_n;
             float2 mv = loadRestMoments(adam_rest, s, idx, max_splats);
             float m = mv.x;
             float v = mv.y;
-            p_out[lane] = adam_scalar((lane == 0u) ? p_pair.x : p_pair.y, g, m, v, lr_rest, bias_correction1, bias_correction2);
+            p_out[lane] = adam_scalar(p_val, g, m, v, lr_rest, bias_correction1, bias_correction2);
             storeRestMoments(adam_rest, s, idx, max_splats, float2(m, max(v, SH_V_FLOOR)), rng);
         }
         features_rest[pbase + u] = packHalf2x(p_out[0], p_out[1]);

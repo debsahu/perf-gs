@@ -20,6 +20,7 @@ class ColmapImageEntry:
     camera: Camera
     # The image's own (COLMAP camera) size; views are stretched to the training size per axis.
     native_size: tuple[int, int] | None = None
+    native_camera: Camera | None = None
 
 
 @dataclass
@@ -322,9 +323,19 @@ def load_colmap(
             proj_matrix=proj.astype(np.float32),
             image_size=(width, height),
         )
+        nat_w, nat_h = int(cam["width"]), int(cam["height"])
+        nat_proj = _projection_matrix(
+            fx=cam["fx"], fy=cam["fy"], cx=cam["cx"], cy=cam["cy"],
+            width=nat_w, height=nat_h,
+        )
+        native_camera = Camera(
+            view_matrix=view.astype(np.float32),
+            proj_matrix=nat_proj.astype(np.float32),
+            image_size=(nat_w, nat_h),
+        )
         image_entries.append(ColmapImageEntry(
             image_id=rec["image_id"], image_name=rec["name"], camera=camera,
-            native_size=(int(cam["width"]), int(cam["height"])),
+            native_size=(nat_w, nat_h), native_camera=native_camera,
         ))
 
     n = pts3d.shape[0]

@@ -1,17 +1,10 @@
 # Copyright (c) 2026 Electronic Arts Inc. All rights reserved.
 
-"""Opacity/scale regularization gradient test.
+"""Opacity, scale, and needle regularization tests.
 
-Validates shaders/losses/regularization.slang, which had NO coverage before.
-The reg implements 3DGS L_reg = w * mean_i(sigmoid(opacity_i)); the per-splat
-opacity-logit gradient is therefore
-
-    d L_reg / d logit_i = w_opacity * sigmoid(o_i) * (1 - sigmoid(o_i)) / n
-
-where n is the LIVE gaussian count (the /n is the scale-stable normalization —
-previously the kernel used inv_n=1.0, a SUM penalty). This test pins the
-formula, sign, and the /n normalization so the mean-vs-sum convention can't
-silently regress.
+The first two tests cover the legacy int64 ``shaders/losses/regularization.slang`` path
+retained for unit compatibility; the remaining tests cover the live FP32 ``adamStep``
+regularization path (``opacity_weight``, ``scale_weight``, ``needle_weight``).
 """
 from __future__ import annotations
 
@@ -208,3 +201,26 @@ def test_fp32_adam_reg_off_is_noop(backend: str):
     after = _read_gaussians(p, n)
     np.testing.assert_array_equal(after[:, 10], before[:, 10])
     np.testing.assert_array_equal(after[:, 3:6], before[:, 3:6])
+    assert p._regularizer is None, "live training/step path must not eagerly instantiate Regularizer"
+
+
+def test_per_pixel_backward_skips_densify_accumulate_when_untracked() -> None:
+    """Even when use_persplat_backward=False, track_screen_grad=False must skip densify_stats.accumulate()."""
+    from unittest.mock import MagicMock
+    from trainer.backend.render.pipeline import TrainingPipeline
+    from trainer.config.config import DensificationProperties, IterationContextualVariables
+
+    fake = MagicMock(spec=TrainingPipeline)
+    fake.backward = MagicMock()
+    fake.backward.tracks_screen_gradient.return_value = True
+    fake._stbn_kwargs.return_value = {}
+    fake.loss_mask_kwargs.return_value = {}
+    fake.densify_stats = MagicMock()
+    fake.geometry = None
+    contextual = IterationContextualVariables(
+        hardness_value=1.0,
+        sh_degree=0,
+        densification_variables=DensificationProperties(track_screen_grad=False, track_blend_weight=False),
+    )
+    TrainingPipeline.record_backward(fake, contextual)
+    fake.densify_stats.accumulate.assert_not_called()

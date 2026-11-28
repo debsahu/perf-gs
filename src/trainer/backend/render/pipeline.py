@@ -417,7 +417,7 @@ class TrainingPipeline:
             with self.commands.marker_group("structure_accum"):
                 self.structure_densifier.accumulate_scores(
                     structure, self.rasterizer.camera_buffer, **kwargs)
-        if self.backward.tracks_screen_gradient(contextual):
+        if (variables is None or variables.track_screen_grad) and self.backward.tracks_screen_gradient(contextual):
             with self.commands.marker_group("accumulate_iter"):
                 self.densify_stats.accumulate()
 

@@ -19,7 +19,7 @@ As of November 2026, **perf-gs** is, to the best of our knowledge, the fastest p
 
 For GPUs with less VRAM, Balanced streams training images from system RAM. On the **6 GB RTX 4050 Laptop GPU** at 30 W, it averaged **139.88 s per scene** and **2.80 GiB at loop end** across the nine Mip-NeRF 360 scenes. [Laptop preset comparison](#rtx-4050-laptop-gpu) · [VRAM and system RAM breakdown](docs/benchmarks.md#where-memory-goes)
 
-[Quickstart](#quickstart) - [Benchmarks](#mip-nerf-360) - [Gallery](#reconstructions)
+[Quickstart](#quickstart) - [Fork additions](#fork-additions) - [Benchmarks](#mip-nerf-360) - [Gallery](#reconstructions)
 
 <div align="center">
 
@@ -124,8 +124,8 @@ This runs Quality's 3,500 steps and continues with the model it just trained. Th
 
 ## Requirements
 
-- **OS and Python.** Python 3.10+. Tested on Windows 11. Linux and macOS are unverified.
-- **GPU.** Tested on the NVIDIA RTX 4050 Laptop GPU (6 GB), RTX 4080 (16 GB), RTX 4090 (24 GB) and AMD Radeon RX 7900 XT (20 GB). The rasterizer supports 32- and 64-lane waves and uses 64-bit integer buffer atomics through Vulkan (default) or Direct3D 12 (Windows).
+- **OS and Python.** Python 3.10+. Tested on Windows 11 and macOS (Apple Silicon via Vulkan / MoltenVK, with main-thread live viewer compatibility). Linux is unverified.
+- **GPU.** Tested on Apple Silicon (MoltenVK), NVIDIA RTX 4050 Laptop GPU (6 GB), RTX 4080 (16 GB), RTX 4090 (24 GB) and AMD Radeon RX 7900 XT (20 GB). The rasterizer supports 32- and 64-lane waves and uses 64-bit integer buffer atomics (with split 2×32-bit carry emulation on MoltenVK) through Vulkan (default) or Direct3D 12 (Windows).
 - **VRAM.** On Mip-NeRF 360, Balanced used 2.72-2.90 GiB at loop end on the RTX 4080 and 4090 and 2.76-2.95 GiB on the RX 7900 XT. Peak and viewer usage can be higher. [GPU memory measurements](docs/benchmarks.md)
 
 ## Quickstart
@@ -186,6 +186,71 @@ Select **Quality+** in the hub or add `--preset quality+` to the training comman
 
 <a id="rtx-4050-laptop-gpu-on-truck"></a>
 
+## Fork additions
+
+This fork extends upstream `perf-gs` with full blend-weight geometry backpropagation, geometric floater suppression, FP32 regularization, high-resolution virtual crops, per-image loss masks, deterministic densification, large-scene memory guards, and Apple Silicon / MoltenVK support.
+
+### In-loop geometric floater pruning
+
+Opt-in post-densify and final floater removal (all off by default):
+
+| flag | default | what it does |
+|---|---|---|
+| `--prune-cam-clearance` | `0.0` | prune splats closer than `fraction * scene_extent` to any training camera |
+| `--prune-min-views` | `0` | prune splats visible in fewer than `N` training views |
+| `--prune-haze-ang` | `0.0` | prune translucent haze splats with `s_max / min_cam_dist` above threshold |
+| `--prune-haze-opacity` | `0.35` | opacity ceiling for `--prune-haze-ang` haze removal |
+| `--prune-max-ang` | `0.0` | prune any splat with `s_max / min_cam_dist` above threshold regardless of opacity |
+| `--floater-prune-min-opacity` | `0.0` | in-loop floater prune opacity floor while healing steps remain |
+| `--final-prune-opacity` | `0.0` | final opacity floor prune after training before eval and PLY export |
+
+### FP32 regularization and 48 MP virtual crops
+
+Per-splat-mean FP32 weight decay inside `adamStep` plus multi-scale native-resolution virtual crops:
+
+| flag | default | what it does |
+|---|---|---|
+| `--opacity-reg` | `0.0` | FP32 per-splat-mean opacity regularization in `adamStep` (typical `0.05–0.25`) |
+| `--scale-reg` | `0.0` | FP32 per-splat-mean scale regularization in `adamStep` |
+| `--needle-reg` | `0.0` | 1D needle aspect-ratio hinge weight on `s_max / s_mid > --needle-ratio` |
+| `--needle-ratio` | `10.0` | aspect-ratio threshold above which `--needle-reg` activates |
+| `--sh-rest-reg` | `0.0` | FP32 L2 decay weight on higher-order SH bands (1–3) |
+| `--crop-scales` | `""` | comma-separated virtual crop zooms from native high-res photos (e.g. `1,2`) |
+| `--crop-from` | `0` | first step to sample zoomed (`> 1x`) virtual crops |
+| `--crop-center-bias` | `0.5` | center-biased vs uniform virtual crop placement probability in `[0, 1]` |
+| `--mip-max-focal` | `0.0` | focal length cap for Mip-Splatting 3D filter (`0` = auto) |
+
+Note: `--crop-scales > 1` is mutually exclusive with `--masks`, `--depth-dir`, and `--normal-dir`.
+
+### Per-image loss masks
+
+| flag | default | what it does |
+|---|---|---|
+| `--masks` | none | folder of per-image loss masks (`<dir>/<image name>.png` or `<stem>.png`, `255` = keep) |
+| `--invert-masks` | `false` | treat `255` as drop (`0` = keep) |
+
+Masked-out pixels contribute no color/SSIM gradient and do not drive densification or pruning. Mutually exclusive with `--w-alpha > 0` and `--crop-scales > 1`.
+
+### Apple Silicon / MoltenVK, deterministic densification & memory guards
+
+- **MoltenVK 64-bit atomics & macOS live viewer:** Emulates full-range `I64Atomic` with split `2×32`-bit carry adds (avoiding 32-bit fixed-point saturation) and runs the live viewer on the main thread with training on a worker thread for macOS AppKit compatibility.
+- **Deterministic densification:** Prefix-sum child slot allocation replaces atomic reservations, and `--cap-order {hash,index}` (`hash` default) picks a spatially uniform parent subset when hitting `--max-splats`.
+- **Large-scene memory & dispatch guards:** `--image-residency compressed` keeps encoded image files in host RAM (`--target-prefetch`, default `4`), training targets stay `uint8`, storage buffers stay within 4 GiB, raster checkpoints split into 4 GiB chunks (and the viewer writes none), and `--max-sort-pairs` is bounded by device dispatch width.
+
+### Combined normals + anti-floater example
+
+```bash
+python -m trainer.frontend.app --scene SCENE --preset quality \
+    --iters 8000 --densify-to 2900 --mip-max-focal 2000 \
+    --normal-dir NORMALS --normal-loss-weight 0.2 \
+    --depth-normal-weight 0.05 --flatten-loss-weight 1.0 \
+    --opacity-reg 0.15 --scale-reg 0.015 --needle-reg 2.0 --needle-ratio 4.0 \
+    --z-near-cull 0.20 --prune-scale3d 0.15 --prune-blend-weight 0.5 \
+    --prune-cam-clearance 0.20 --prune-min-views 3 \
+    --prune-haze-ang 0.035 --prune-haze-opacity 0.35 --prune-max-ang 0.08 \
+    --final-prune-opacity 0.01 --image-residency stream
+```
+
 ## Depth and normal priors
 
 Optional geometry losses, all off by default. Without these flags training is unchanged.
@@ -214,9 +279,10 @@ python -m trainer.frontend.app --scene SCENE --preset quality \
 
 **How it works.** A per-splat pass computes each splat's camera-frame normal (its smallest-scale axis, turned to
 face the camera along the splat's own view ray) and its depth. The forward composites both with the color's blend
-weights. For these terms the weights are constants. So the gradient reaches the means and rotations through the
-per-splat features, and never reaches opacity or the 2D footprint. The backward needs four more sums per splat and
-no extra checkpoints. The image terms are means over their supervised pixels, scaled by 3WH, so a weight means what
+weights. Reverse-bucket `geomBlendBackward` (`shaders/rasterize/tile_binned/geom_blend_backward.slang`) reuses the
+forward pass's raster checkpoints (with no extra checkpoint buffers) to backpropagate full blend-weight gradients
+(`dL/dalpha`, `dL/dA`) through transmittance and alpha to opacity, 2D covariance/scales, rotations, and means in
+addition to the per-splat feature gradients. The image terms are means over their supervised pixels, scaled by 3WH, so a weight means what
 it means beside a per-pixel-mean L1 (this trainer sums its photometric loss over pixels). Flatten is a mean over live
 splats with the same scale. Counts and sums are exact integers or 64-bit fixed point, so they do not depend on
 thread order. A rendered depth under 1 mm is invalid (that bounds every disparity sum), and a plane depth over 10 km
@@ -236,7 +302,7 @@ exceed 1.1. A map that points away from the camera, or is read with the wrong en
 valid pixel stops it too; one under half valid only warns (partial maps are legitimate). A float TIFF with an
 orientation tag other than 1 is refused: the decoder would turn its pixels but not its normal vectors.
 
-**Not supported with these terms:** the per-pixel reference backward and STBN. Both are refused.
+**Not supported with these terms:** the per-pixel reference backward, STBN, and `--crop-scales > 1`. Each is refused.
 
 Tests: `tests/test_geometry_priors.py` (GPU: loss gradients against central differences of a float64 reference,
 the backward against weights read back from the forward, the feature chain against host differences, flatten,

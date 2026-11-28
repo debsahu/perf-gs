@@ -7,8 +7,8 @@
 // composites two more per-splat quantities beside color, with the same blend weights:
 //   n_i  the splat's unit normal in the camera frame (its smallest-scale axis, facing the camera)
 //   s_i  its depth: the camera-frame z of the mean ("center"), or the plane offset dot(n_i, mean)
-// into aux_image = (N, S) = (sum_i w_i n_i, sum_i w_i s_i). The blend weights are treated as
-// constants by these terms: they move means and rotations, never opacity or 2D footprints.
+// into aux_image = (N, S) = (sum_i w_i n_i, sum_i w_i s_i). A dedicated reverse-bucket blend
+// backward chains dL/d(N, S, A) through both the per-splat features and the blend weights.
 // Off by default, and then every shader compiles exactly as without this header.
 #ifndef GEOM_PRIORS
 #define GEOM_PRIORS 0

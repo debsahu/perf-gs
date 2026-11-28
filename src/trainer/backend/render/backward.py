@@ -147,7 +147,6 @@ class RasterBackward:
             grad_color_b=grads["color_b"].storage,
             grad_2d_x_iter=self._gradients.screen_x.storage,
             grad_2d_y_iter=self._gradients.screen_y.storage,
-            **(self.geometry.blend_kwargs() if self.geometry is not None else {}),
         )
 
     def _record_blend(self, stbn_kwargs: dict, backward_stbn: dict, tracking: dict,
@@ -196,6 +195,17 @@ class RasterBackward:
                 pixel_phase=self._pixel_phase,
                 **backward_stbn,
                 extinction_hardness=hardness)
+        if self.geometry is not None and self.geometry.image_terms and self.geometry.active:
+            self.geometry.record_blend_backward(
+                num_tiles_x=self._rasterizer.num_tiles_x,
+                num_tiles_y=self._rasterizer.num_tiles_y,
+                raster=r,
+                sorted_values=self._rasterizer.sorted_values,
+                camera=self._rasterizer.camera_buffer,
+                grads=self._gradients,
+                pixel_phase=self._pixel_phase,
+                hardness=hardness,
+            )
         self._pixel_phase += 1
 
     def _record_projection(self) -> None:

@@ -4,8 +4,8 @@
 
 ``GeometryForward`` writes each splat's camera-frame (normal, depth) and is composited by the
 forward into ``aux_image`` (shader define GEOM_PRIORS). ``GeometryTerms`` turns that composite
-and the priors into dL/d(N, S) for the blend backward, then chains the per-splat seeds to the
-means and rotations, and adds the flatten term. Blend weights are constants for these terms.
+and the priors into dL/d(N, S, A) for the geometry blend backward, chains the per-splat seeds to
+the means and rotations, propagates coverage gradients into 2D seeds/opacity, and adds the flatten term.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import numpy as np
 import slangpy as spy
 
 from trainer.backend.compute.device import define_enabled
+from trainer.backend.compute.execution import TILE_HEIGHT, TILE_WIDTH
 from trainer.backend.compute.gpu import CommandRecorder
 from trainer.backend.compute.kernels import KernelLibrary
 from trainer.config.config import GeometryConfig
@@ -50,7 +51,7 @@ def geometry_estimate_bytes(config: GeometryConfig | None, *, capacity: int, wid
         return 0
     cap, pixels = max(1, int(capacity)), int(width) * int(height)
     forward = 16 * cap + 16 * pixels                        # geom_data, aux_image
-    terms = 2 * 16 * pixels + len(SEED_NAMES) * 8 * cap + 8 * GEOM_STATS_SLOTS   # resolved, dL_dAux, seeds, stats
+    terms = 2 * 16 * pixels + 4 * pixels + len(SEED_NAMES) * 8 * cap + 8 * GEOM_STATS_SLOTS   # resolved, dL_dAux, dL_dA, seeds, stats
     priors = 2 * pixels + 4 * pixels                        # r16_uint depth, rgba8_uint normal
     return forward + terms + priors
 
@@ -123,6 +124,7 @@ class GeometryTerms:
         "resolve": ("losses/geom_loss.slang", "geomResolve"),
         "ssi_moments": ("losses/geom_loss.slang", "geomSsiMoments"),
         "grad": ("losses/geom_loss.slang", "geomGrad"),
+        "blend_backward": ("rasterize/tile_binned/geom_blend_backward.slang", "geomBlendBackward"),
     }
     BACKWARD_KERNELS = {"geom_backward": ("rasterize/tile_binned/geom_backward.slang", "geomBackward")}
 
@@ -154,6 +156,8 @@ class GeometryTerms:
                 raise RuntimeError("the forward's depth source does not match the loss's")
             self.resolved = _texture(device, spy.Format.rgba32_float, width, height, "geom_resolved")
             self.dL_dAux = _texture(device, spy.Format.rgba32_float, width, height, "geom_dL_dAux")
+            self.dL_dA = _texture(device, spy.Format.r32_float, width, height, "geom_dL_dA")
+            self.dL_dA.copy_from_numpy(np.zeros((height, width), dtype=np.float32))
             self.seeds = {n: _buffer(device, 8 * max(1, capacity), f"grad_geom_{n}") for n in SEED_NAMES}
             for b in self.seeds.values():
                 b.copy_from_numpy(np.zeros(2 * max(1, capacity), dtype=np.uint32))
@@ -225,18 +229,18 @@ class GeometryTerms:
         return float(c.depth_weight), float(c.normal_weight), float(c.depth_normal_weight)
 
     def record_loss(self, *, output_image: spy.Texture, camera, loss_mask: dict) -> None:
-        """Pass R then pass G: writes dL_dAux. ``loss_mask`` is ``{"loss_mask": target}``."""
+        """Pass R then pass G: writes dL_dAux and dL_dA. ``loss_mask`` is ``{"loss_mask": target}``."""
         if not self.image_terms:
             return
         commands = self._commands
         threads = [self.width, self.height, 1]
         if not self.active:
-            # The blend backward still reads dL_dAux: zero it once (a weightless grad pass writes zeros and touches
-            # no counter), then nothing until the terms switch on. The priors are not uploaded either.
+            # Zero dL_dAux/dL_dA once when terms go inactive, then nothing until they switch on.
             if not self._grad_zeroed:
                 frame = self._frame_kwargs(output_image, camera, loss_mask)
                 frame.update(has_depth=0, has_normal=0)
-                commands.dispatch(self._k.grad, "geom_grad_zero", thread_count=threads, dL_dAux=self.dL_dAux,
+                commands.dispatch(self._k.grad, "geom_grad_zero", thread_count=threads,
+                                  dL_dAux=self.dL_dAux, dL_dA=self.dL_dA,
                                   depth_space=0, normal_cos=0, w_depth=0.0, w_normal=0.0, w_dn=0.0, **frame)
                 self._grad_zeroed = True
             return
@@ -255,18 +259,38 @@ class GeometryTerms:
                                   units_per_meter=frame["units_per_meter"], has_depth=1,
                                   **(loss_mask if self.loss_mask else {}))
             commands.dispatch(self._k.grad, "geom_grad", thread_count=threads,
-                              dL_dAux=self.dL_dAux,
+                              dL_dAux=self.dL_dAux, dL_dA=self.dL_dA,
                               depth_space=DEPTH_SPACES.index(self.config.depth_space),
                               normal_cos=int(self.config.normal_loss == "cos"),
                               w_depth=w_d, w_normal=w_n, w_dn=w_dn, **frame)
 
     # ------------------------------------------------------------------ backward
 
-    def blend_kwargs(self) -> dict:
-        """Extra arguments of the blend backward kernels under GEOM_PRIORS."""
-        if not self.image_terms:
-            return {}
-        return {"dL_dAux": self.dL_dAux, **{f"grad_geom_{n}": b for n, b in self.seeds.items()}}
+    def record_blend_backward(self, *, num_tiles_x: int, num_tiles_y: int, raster, sorted_values,
+                              camera, grads, pixel_phase: int, hardness: float) -> None:
+        """Tile-binned reverse-bucket blend backward for dL/d(N, S, A)."""
+        if not self.image_terms or not self.active:
+            return
+        self._commands.dispatch(
+            self._k.blend_backward, "geom_blend_backward",
+            thread_count=[num_tiles_x * TILE_WIDTH, num_tiles_y * TILE_HEIGHT, 1],
+            blend_data=raster.blend_data.storage,
+            geom_data=self.forward.geom_data,
+            tile_start=raster.tile_start.storage,
+            tile_end=raster.tile_end.storage,
+            sorted_gaussian_ids=sorted_values.storage,
+            bucket_offsets=raster.bucket_offsets.storage,
+            raster_checkpoints=[chunk.storage for chunk in raster.raster_checkpoints],
+            camera=camera,
+            gaussian_count_per_pixel=raster.gaussian_count_per_pixel,
+            dL_dAux=self.dL_dAux,
+            dL_dA=self.dL_dA,
+            **grads.seed_kwargs(),
+            grad_opacity=grads.params["opacity"].storage,
+            **{f"grad_geom_{n}": b for n, b in self.seeds.items()},
+            pixel_phase=pixel_phase,
+            extinction_hardness=hardness,
+        )
 
     def flatten_coefficient(self) -> float:
         """w * 3WH / U (the shader divides by the live count): this trainer's photometric loss is a

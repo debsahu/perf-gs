@@ -117,14 +117,15 @@ def supervision(f: Frame, s: Settings):
     return {"depth": depth, "normal": normal, "dn": dn, "ab": ab}
 
 
-def loss(F: np.ndarray, f: Frame, s: Settings, sets: dict) -> float:
-    """The frame's geometry loss at composite F, on the frozen sets."""
+def loss(F: np.ndarray, f: Frame, s: Settings, sets: dict, A: np.ndarray | None = None) -> float:
+    """The frame's geometry loss at composite F (and optional alpha A), on the frozen sets."""
     H, W = F.shape[:2]
     scale = 3.0 * W * H
     N, S = F[..., :3], F[..., 3]
+    alpha = f.A if A is None else A
     nh = N / np.sqrt(np.maximum(np.sum(N * N, -1), 1e-24))[..., None]
     with np.errstate(divide="ignore", invalid="ignore"):
-        D = S / np.sum(N * f.rays, -1) if s.plane else S / f.A
+        D = S / np.sum(N * f.rays, -1) if s.plane else S / alpha
     total = 0.0
     dmask = sets["depth"]
     if s.w_d > 0 and dmask.any():
@@ -171,6 +172,28 @@ def fd_gradient(f: Frame, s: Settings, eps: float = 1e-6) -> tuple[np.ndarray, d
                 lm = loss(F, f, s, sets)
                 F[y, x, k] = old
                 grad[y, x, k] = (lp - lm) / (2 * step)
+    return grad, sets
+
+
+def fd_gradient_A(f: Frame, s: Settings, eps: float = 1e-6) -> tuple[np.ndarray, dict]:
+    """Central finite differences of the loss with respect to composited alpha A on the frozen sets."""
+    sets = supervision(f, s)
+    F = f.F.astype(np.float64)
+    A = f.A.astype(np.float64).copy()
+    grad = np.zeros_like(A)
+    H, W = A.shape
+    for y in range(H):
+        for x in range(W):
+            old = A[y, x]
+            if old == 0.0:
+                continue
+            step = eps * max(abs(old), 1e-3)
+            A[y, x] = old + step
+            lp = loss(F, f, s, sets, A=A)
+            A[y, x] = old - step
+            lm = loss(F, f, s, sets, A=A)
+            A[y, x] = old
+            grad[y, x] = (lp - lm) / (2 * step)
     return grad, sets
 
 

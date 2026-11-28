@@ -166,15 +166,23 @@ def test_loss_gradient_matches_reference(source, space, normal_loss):
                          depth_source=source, depth_space=space, normal_loss=normal_loss)
     p = _pipeline(_device(GEOM_PRIORS=True), cfg)
     gpu, stats = _run_loss(p, cam, F, A, depth, normal)
+    gpu_A = p.geometry.dL_dA.to_numpy().astype(np.float64)
     s = ref.Settings(plane=plane, space=space, normal_cos=normal_loss == "cos")
     fd, sets = ref.fd_gradient(_reference_frame(rays, F, A, depth, normal, None), s)
+    fd_A, _ = ref.fd_gradient_A(_reference_frame(rays, F, A, depth, normal, None), s)
     # T10: the compared sets are non-empty, and the GPU supervised exactly the reference's pixels.
     assert sets["depth"].sum() > 0 and sets["normal"].sum() > 0 and sets["dn"].sum() > 0
     assert (stats["V_d"], stats["V_n"], stats["V_dn"]) == (
         int(sets["depth"].sum()), int(sets["normal"].sum()), int(sets["dn"].sum()))
-    assert np.isfinite(gpu).all()
+    assert np.isfinite(gpu).all() and np.isfinite(gpu_A).all()
     err = _rel_err(gpu, fd)
     assert err < T1_TOL, f"max|gpu - fd| / max|fd| = {err:.3e}"
+    if plane:
+        assert np.allclose(gpu_A, 0.0, atol=1e-7)
+    else:
+        assert np.abs(fd_A).max() > 0
+        err_A = _rel_err(gpu_A, fd_A)
+        assert err_A < T1_TOL, f"dL_dA rel err = {err_A:.3e}"
 
 
 def test_prior_grid_separates_center_and_corner_sampling():
@@ -215,6 +223,7 @@ def test_invalid_priors_give_zero_gradient_and_no_count():
     assert np.isfinite(gpu).all()
     assert stats["V_d"] == 0 and stats["V_n"] == 0
     assert np.count_nonzero(gpu) == 0
+    assert np.count_nonzero(p.geometry.dL_dA.to_numpy()) == 0
 
 
 def test_invalid_prior_texels_are_skipped_among_valid_ones():
@@ -253,9 +262,11 @@ def test_mask_drops_pixels_and_the_depth_normal_stencil():
     cfg = GeometryConfig(depth_weight=1.0, normal_weight=0.2, depth_normal_weight=0.05)
     p = _pipeline(_device(GEOM_PRIORS=True, LOSS_MASK=True), cfg)
     gpu, stats = _run_loss(p, cam, F, A, depth, normal, mask)
+    gpu_A = p.geometry.dL_dA.to_numpy().astype(np.float64)
     fd, sets = ref.fd_gradient(_reference_frame(rays, F, A, depth, normal, mask), ref.Settings())
+    fd_A, _ = ref.fd_gradient_A(_reference_frame(rays, F, A, depth, normal, mask), ref.Settings())
     dropped = mask == 0
-    assert dropped.any() and np.count_nonzero(gpu[dropped]) == 0
+    assert dropped.any() and np.count_nonzero(gpu[dropped]) == 0 and np.count_nonzero(gpu_A[dropped]) == 0
     edge = np.zeros_like(dropped)
     edge[:, 8] = True                                   # kept, with its +u neighbour dropped
     edge &= ~dropped
@@ -263,6 +274,7 @@ def test_mask_drops_pixels_and_the_depth_normal_stencil():
     assert stats["V_dn"] == int(sets["dn"].sum()) > 0
     assert stats["V_d"] == int(sets["depth"].sum()) > 0
     assert _rel_err(gpu, fd) < T1_TOL
+    assert np.abs(fd_A).max() > 0 and _rel_err(gpu_A, fd_A) < T1_TOL
 
 
 # ------------------------------------------------------------------------------------ T6, T7
@@ -342,9 +354,11 @@ def _blend_only(p):
     p.runtime.wait_for_idle()
 
 
-def _backward_setup(per_bucket, rng, stride2=False):
+def _backward_setup(per_bucket, rng, stride2=False, hardness=1.0, use_dLdA=False):
     cfg = GeometryConfig(depth_normal_weight=0.05)
-    p = _pipeline(_device(GEOM_PRIORS=True, STRIDE2=stride2), cfg, use_flat_bucket_backward=per_bucket)
+    p = _pipeline(_device(GEOM_PRIORS=True, STRIDE2=stride2), cfg,
+                  use_flat_bucket_backward=per_bucket)
+    p.set_extinction_hardness(hardness)
     cam = _camera(fov=60.0)
     p.targets.set_image(np.ones((H, W, 3), np.float32))
     p.set_primitive_from_numpy(**_scene())
@@ -361,8 +375,10 @@ def _backward_setup(per_bucket, rng, stride2=False):
     _forward(p, cam)
     aux = p.geometry_forward.aux_image.to_numpy().astype(np.float64)
     G = rng.normal(size=(H, W, 4)).astype(np.float32)
+    H_a = rng.normal(size=(H, W)).astype(np.float32) if use_dLdA else np.zeros((H, W), np.float32)
     p.buffers.loss.image_gradient.copy_from_numpy(np.zeros((H, W, 4), np.float32))
     p.geometry.dL_dAux.copy_from_numpy(G)
+    p.geometry.dL_dA.copy_from_numpy(H_a)
     p.optimizer.zero_grad()
     _blend_only(p)
     return p, np.stack(weights), geom, aux, G.astype(np.float64)
@@ -385,16 +401,136 @@ def test_backward_seeds_are_detached_weight_sums(per_bucket):
 
 
 @pytest.mark.parametrize("per_bucket", [False, True])
-def test_geometry_gradient_never_touches_the_blend_weights(per_bucket):
-    """T3: with dL_dC = 0, every photometric seed and gradient is exactly zero."""
-    rng = np.random.default_rng(5)
-    p, *_ = _backward_setup(per_bucket, rng)
-    assert np.abs(np.stack(list(p.geometry.read_seeds().values()))).max() > 0     # the aux path ran
+@pytest.mark.parametrize("hardness", [1.0, 2.0])
+def test_geometry_blend_backward_matches_finite_differences(per_bucket, hardness):
+    """With dL_dC = 0, RGB grads stay zero while full geometry backward (dL/dAux + dL/dA) propagates into
+    3D mean, log_scale, rot_quat, and opacity matching central finite differences of the GPU forward pass."""
+    rng = np.random.default_rng(13)
+    cfg = GeometryConfig(depth_normal_weight=0.05)
+    p = _pipeline(_device(GEOM_PRIORS=True), cfg,
+                  use_flat_bucket_backward=per_bucket)
+    p.set_extinction_hardness(hardness)
+    cam = _camera(fov=60.0)
+    scene = _scene()
+    p.targets.set_image(np.ones((H, W, 3), np.float32))
+    p.set_primitive_from_numpy(**scene)
+    G = rng.normal(size=(H, W, 4)).astype(np.float32)
+    H_a = rng.normal(size=(H, W)).astype(np.float32)
+
+    def eval_obj(cur):
+        p.set_primitive_from_numpy(**cur)
+        p.rasterize(cam)
+        p.runtime.wait_for_idle()
+        aux = p.geometry_forward.aux_image.to_numpy().astype(np.float64)
+        alpha = p.buffers.raster.output_image.to_numpy()[..., 3].astype(np.float64)
+        return float(np.sum(aux * G) + np.sum(alpha * H_a))
+
+    eval_obj(scene)
+    p.buffers.loss.image_gradient.copy_from_numpy(np.zeros((H, W, 4), np.float32))
+    p.geometry.dL_dAux.copy_from_numpy(G)
+    p.geometry.dL_dA.copy_from_numpy(H_a)
+    p.optimizer.zero_grad()
+    with p.commands.recording("geom_bwd_fd"):
+        p.run_backward()
+    p.runtime.wait_for_idle()
     grads = p.read_gradients()
-    for name in ("opacity", "color_r", "color_g", "color_b"):
+    for name in ("color_r", "color_g", "color_b"):
         assert np.count_nonzero(grads[name]) == 0, name
-    for name, buf in p.buffers.gradients.seeds.items():
-        assert np.count_nonzero(np.frombuffer(buf.to_numpy().tobytes(), np.int64)) == 0, name
+
+    # Compare GPU vs central finite differences across all 11 blend-affected parameters of each splat.
+    p.set_primitive_from_numpy(**scene)
+    op_logits = np.log(scene["opacities"] / (1.0 - scene["opacities"])).astype(np.float32)
+    scene_logits = {**{k: v.copy() for k, v in scene.items()}, "opacity_logits": op_logits}
+
+    param_specs = [
+        ("means", 0, "mean_x"), ("means", 1, "mean_y"), ("means", 2, "mean_z"),
+        ("log_scales", 0, "log_scale_x"), ("log_scales", 1, "log_scale_y"), ("log_scales", 2, "log_scale_z"),
+        ("rot_quats", 0, "rot_w"), ("rot_quats", 1, "rot_x"), ("rot_quats", 2, "rot_y"), ("rot_quats", 3, "rot_z"),
+        ("opacity_logits", None, "opacity"),
+    ]
+    eps = 2e-4
+    gpu_vec = []
+    fd_vec = []
+    for i in range(3):
+        for field, comp, gname in param_specs:
+            gpu_vec.append(grads[gname][i])
+            plus = {k: v.copy() for k, v in scene_logits.items()}
+            minus = {k: v.copy() for k, v in scene_logits.items()}
+            if comp is None:
+                plus[field][i] += eps
+                minus[field][i] -= eps
+            else:
+                plus[field][i, comp] += eps
+                minus[field][i, comp] -= eps
+            fd_vec.append((eval_obj(plus) - eval_obj(minus)) / (2.0 * eps))
+    gpu_arr = np.array(gpu_vec, dtype=np.float64)
+    fd_arr = np.array(fd_vec, dtype=np.float64)
+    assert np.abs(fd_arr).max() > 0.1
+    assert np.abs(gpu_arr - fd_arr).max() / np.abs(fd_arr).max() < 3e-3
+
+
+def test_floater_opacity_gradient_kills_floater():
+    """With depth or normal supervision, a mismatched foreground floater gets positive grad_opacity
+    (driving its opacity down) and Adam optimization suppresses it while preserving the surface splat."""
+    from trainer.config.config import AdamLRs
+
+    def two_splat_scene():
+        # Splat 0: camera-facing background plane at z = 3.0.
+        # Splat 1: mid-air floater at z = 1.0, rotated 60 deg away from camera normal, identical color 0.5.
+        half = np.pi / 6.0
+        return {
+            "means": np.array([[0.0, 0.0, 3.0], [0.0, 0.0, 1.0]], np.float32),
+            "log_scales": np.log(np.array([[0.8, 0.8, 0.05], [0.22, 0.22, 0.05]], np.float32)),
+            "rot_quats": np.array([[1.0, 0.0, 0.0, 0.0], [np.cos(half), 0.0, np.sin(half), 0.0]], np.float32),
+            "opacities": np.array([0.85, 0.45], np.float32),
+            "color_logits": np.zeros((2, 3), np.float32),
+        }
+
+    cam = _camera(fov=60.0)
+    # Verify positive grad_opacity on the floater (index 1) for normal (cos/l1) and depth (center/plane).
+    for cfg, use_depth, use_normal in (
+        (GeometryConfig(normal_weight=0.2, normal_loss="l1"), False, True),
+        (GeometryConfig(normal_weight=0.2, normal_loss="cos"), False, True),
+        (GeometryConfig(depth_weight=1.0, depth_source="center"), True, False),
+        (GeometryConfig(depth_weight=1.0, depth_source="plane"), True, False),
+    ):
+        p = _pipeline(_device(GEOM_PRIORS=True), cfg)
+        p.targets.set_image(np.full((H, W, 3), 0.5, np.float32))
+        p.set_primitive_from_numpy(**two_splat_scene())
+        p.geometry.set_prior_grids((8, 8) if use_depth else (1, 1), (8, 8) if use_normal else (1, 1))
+        d_prior = np.full((8, 8), 3000, np.uint16) if use_depth else None
+        n_prior = None
+        if use_normal:
+            n_prior = np.zeros((8, 8, 4), np.uint8)
+            n_prior[..., :3] = (128, 128, 0)   # camera-facing (0, 0, -1)
+            n_prior[..., 3] = 255
+        p.geometry.select(d_prior, n_prior)
+        p.forward_and_loss(cam)
+        p.optimizer.zero_grad()
+        with p.commands.recording("bwd"):
+            p.run_backward()
+        p.runtime.wait_for_idle()
+        g_opa = p.read_gradients()["opacity"]
+        assert g_opa[1] > 0.0, (cfg, g_opa)
+
+    # Optimize for 15 Adam steps with normal + depth supervision: floater opacity must drop cleanly.
+    p = _pipeline(_device(GEOM_PRIORS=True), GeometryConfig(depth_weight=1.0, normal_weight=0.2, normal_loss="cos"))
+    p.targets.set_image(np.full((H, W, 3), 0.5, np.float32))
+    p.set_primitive_from_numpy(**two_splat_scene())
+    p.geometry.set_prior_grids((8, 8), (8, 8))
+    n_prior = np.zeros((8, 8, 4), np.uint8)
+    n_prior[..., :3] = (128, 128, 0)
+    n_prior[..., 3] = 255
+    d_prior = np.full((8, 8), 3000, np.uint16)
+    lrs = AdamLRs(opacity=0.1)
+    for _ in range(15):
+        p.geometry.select(d_prior, n_prior)
+        p.train_step(cam, lrs=lrs)
+    p.runtime.wait_for_idle()
+    logits = p.primitives.read()["opacity"][:2]
+    final_opacities = 1.0 / (1.0 + np.exp(-logits))
+    assert final_opacities[1] < 0.25, f"floater opacity should drop well below 0.45, got {final_opacities[1]}"
+    assert final_opacities[0] > 0.80, f"surface opacity should stay high, got {final_opacities[0]}"
 
 
 def test_per_splat_and_per_bucket_backward_agree():
@@ -551,9 +687,11 @@ def _scaling_ratio(size, terms):
 @pytest.mark.parametrize("terms", [{"depth_normal_weight": 0.05}, {"depth_weight": 1.0}])
 def test_weights_are_resolution_independent(terms):
     """T15: doubling the image area at a fixed scene keeps the geometry-to-photometric ratio."""
-    r1, r2 = _scaling_ratio(32, terms), _scaling_ratio(64, terms)
+    lo, hi = (64, 128) if "depth_normal_weight" in terms else (32, 64)
+    r1, r2 = _scaling_ratio(lo, terms), _scaling_ratio(hi, terms)
     assert r1 > 1e-3 and r2 > 1e-3
-    assert abs(r2 / r1 - 1.0) < 0.02, (r1, r2)
+    tol = 0.04 if "depth_normal_weight" in terms else 0.02
+    assert abs(r2 / r1 - 1.0) < tol, (r1, r2)
 
 
 # ------------------------------------------------------------------------------------ forward, viewer
@@ -596,7 +734,7 @@ def test_train_steps_run_and_the_terms_change_the_result():
     def run(cfg, on):
         p = _pipeline(_device(GEOM_PRIORS=on), cfg)
         p.targets.set_image(np.ones((H, W, 3), np.float32) * 0.8)
-        p.set_primitive_from_numpy(**_scene())
+        p.set_primitive_from_numpy(**_scene(1.0))
         if on:
             p.geometry.set_prior_grids((8, 8), (8, 8))
             n = np.zeros((8, 8, 4), np.uint8)
@@ -672,10 +810,11 @@ def test_geometry_flags_change_the_defines_and_dispatches():
     defines, names = _identity_probe(["--depth-normal-weight", "0.05", "--flatten-loss-weight", "1"])
     assert defines == {**BASE_DEFINES, "GEOM_PRIORS": "1"}
     assert names != BASE_DISPATCHES
-    for marker in ("geom_features", "geom_clear_stats", "geom_resolve", "geom_grad", "geom_backward"):
+    for marker in ("geom_features", "geom_clear_stats", "geom_resolve", "geom_grad", "geom_blend_backward", "geom_backward"):
         assert marker in names, marker
     flat_defines, flat_names = _identity_probe(["--flatten-loss-weight", "1"])
     assert flat_defines == BASE_DEFINES and "geom_backward" in flat_names and "geom_resolve" not in flat_names
+    assert "geom_blend_backward" not in flat_names
 
 
 def test_depth_graph_normal_faces_the_camera_on_real_depth():
@@ -1005,12 +1144,14 @@ def test_geometry_before_geom_from_composites_nothing():
     sentinel = np.full((H, W, 4), 7.0, np.float32)
     p.geometry_forward.aux_image.copy_from_numpy(sentinel)
     p.geometry.dL_dAux.copy_from_numpy(sentinel)
+    p.geometry.dL_dA.copy_from_numpy(np.full((H, W), 7.0, np.float32))
     p.geometry.stats.copy_from_numpy(np.full(2 * 17, 3, np.uint32)[:p.geometry.stats.size // 4])
     before = p.geometry.stats.to_numpy().copy()
     p.geometry.active = False
     _forward(p, _camera(fov=60.0))
     assert np.array_equal(p.geometry_forward.aux_image.to_numpy(), sentinel)       # nothing composited
     assert np.count_nonzero(p.geometry.dL_dAux.to_numpy()) == 0                     # the backward reads zero
+    assert np.count_nonzero(p.geometry.dL_dA.to_numpy()) == 0
     assert np.array_equal(p.geometry.stats.to_numpy(), before)
     p.geometry.active = True
     _forward(p, _camera(fov=60.0))

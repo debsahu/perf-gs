@@ -175,8 +175,8 @@ def build_parser() -> argparse.ArgumentParser:
         "depth and normal priors",
         "All off by default. Weights are Brush-equivalent: each image term is a mean over its "
         "supervised pixels, scaled to sit beside a per-pixel-mean L1 (this trainer sums its "
-        "photometric loss over pixels). The image terms move means and rotations only: the blend "
-        "weights are constants for them, so opacity and 2D footprints get no gradient from them.")
+        "photometric loss over pixels). Gradients propagate through both the per-splat features "
+        "and the compositing blend weights (means, rotations, 2D footprints, and opacity).")
     geometry.add_argument("--depth-dir", type=str, default=None,
                     help="depth priors, <DIR>/<image name>.<ext> or <DIR>/<stem>.<ext> (png, tiff, tif): "
                          "16-bit PNG in millimetres or float32 TIFF in metres, 0 = invalid. Any grid "

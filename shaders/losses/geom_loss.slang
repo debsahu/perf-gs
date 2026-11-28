@@ -5,11 +5,11 @@
 //   geomResolve  per pixel: rendered depth D and normal nh -> geom_resolved = (nh, D), zeros where
 //                invalid; counts of supervised pixels and the scale-shift sums, summed exactly
 //                (integers and 64-bit fixed point) into geom_stats.
-//   geomGrad     per pixel: dL/d(N, S) -> dL_dAux, by bwd_diff of the pixel's share of the loss.
+//   geomGrad     per pixel: dL/d(N, S) -> dL_dAux and dL/dA -> dL_dA, by bwd_diff of the pixel's share of the loss.
 // Every term is a mean over its supervised pixels, scaled by 3WH so that a weight means what it
 // means beside a per-pixel-mean photometric L1 (this trainer sums its photometric loss over pixels).
 //
-// Rendered depth: center D = S / A (A = 1 - T, a constant here); plane D = S / dot(N, r) (the ray
+// Rendered depth: center D = S / A (A = 1 - T); plane D = S / dot(N, r) (the ray
 // through the pixel center meets the composited plane). Residuals are in metres: D_m = D / U with
 // U = scene units per metre. Invalid pixels are skipped before any division, never multiplied by
 // zero afterwards.
@@ -209,7 +209,6 @@ void geomNormalFromDepthTest(
 struct GeomPixelCtx
 {
     uint plane;
-    float A;
     float U;
     float3 r0;
     bool need_D;
@@ -254,15 +253,15 @@ float normalError(float3 nh, no_diff GeomPixelCtx c)
     return abs(nh.x - c.g.x) + abs(nh.y - c.g.y) + abs(nh.z - c.g.z);
 }
 
-// The part of the frame's geometry loss that depends on this pixel's composite F = (N, S).
+// The part of the frame's geometry loss that depends on this pixel's composite F = (N, S) and alpha A.
 [Differentiable]
-float geomPixelLoss(float4 F, no_diff GeomPixelCtx c)
+float geomPixelLoss(float4 F, float A, no_diff GeomPixelCtx c)
 {
     float3 N = F.xyz;
     float3 nh = N * rsqrt(max(dot(N, N), 1e-24));
     float D = 0.0;
     if (c.need_D)
-        D = (c.plane != 0u) ? F.w / dot(N, c.r0) : F.w / c.A;
+        D = (c.plane != 0u) ? F.w / dot(N, c.r0) : F.w / A;
     float L = 0.0;
     if (c.depth_on)
         L += c.kd * abs(depthResidual(D, c));
@@ -495,6 +494,7 @@ void geomGrad(
     RWTexture2D<float4> geom_resolved,
     RWStructuredBuffer<uint2> geom_stats,
     RWTexture2D<float4> dL_dAux,
+    RWTexture2D<float> dL_dA,
     uniform uint2 frame_dim,
     uniform uint plane_depth,
     uniform float min_alpha,
@@ -559,8 +559,8 @@ void geomGrad(
     {
         GeomPixelCtx c = {};
         c.plane = plane_depth;
-        c.A = output_image[p].a;
         c.U = units_per_meter;
+        float A = output_image[p].a;
         float4 F = aux_image[p];
 
         float D, m; float3 nh, r0;
@@ -619,17 +619,21 @@ void geomGrad(
         c.need_D = c.depth_on || c.dn_self || c.dn_left || c.dn_up;
 
         float4 grad = float4(0.0);
+        float grad_A = 0.0;
         if (c.need_D || c.normal_on)
         {
             var dpF = diffPair(F);
-            bwd_diff(geomPixelLoss)(dpF, c, 1.0);
+            var dpA = diffPair(A);
+            bwd_diff(geomPixelLoss)(dpF, dpA, c, 1.0);
             grad = dpF.d;
+            grad_A = dpA.d;
             if (c.depth_on)
                 values[GS_LD - GS_LD] = geomToFixed(abs(depthResidual(D, c)));
             if (c.normal_on)
                 values[GS_LN - GS_LD] = geomToFixed(normalError(nh, c));
         }
         dL_dAux[p] = grad;
+        dL_dA[p] = grad_A;
     }
     groupReduceAdd(tid, values, GS_LD, 3u, geom_stats);
 }

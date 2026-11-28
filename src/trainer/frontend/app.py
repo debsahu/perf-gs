@@ -1154,8 +1154,13 @@ class TrainingLoop:
                 scales = self.crop_scales
                 if len(scales) == 3:
                     span = max(1, (int(self.args.iters or 3500) - self.crop_from))
-                    late = (context.step_number - self.crop_from) >= (span * 0.5)
-                    probs = (0.20, 0.30, 0.50) if late else (0.35, 0.40, 0.25)
+                    progress = (context.step_number - self.crop_from) / float(span)
+                    if progress >= 0.85:
+                        probs = (0.75, 0.25, 0.00)
+                    elif progress >= 0.40:
+                        probs = (0.45, 0.35, 0.20)
+                    else:
+                        probs = (0.50, 0.35, 0.15)
                     scale = float(self.crop_rng.choice(scales, p=probs))
                 else:
                     scale = float(self.crop_rng.choice(scales))

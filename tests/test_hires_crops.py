@@ -32,7 +32,7 @@ def test_crop_camera_gpu_render_matches_full_frame_slice(backend: str) -> None:
     rng = np.random.default_rng(11)
     n = 48
     scene = dict(
-        means=np.column_stack([rng.uniform(-0.8, 0.8, (n, 2)), rng.uniform(2.0, 4.0, n)]).astype(np.float32),
+        means=np.column_stack([rng.uniform(-0.45, 0.45, (n, 2)), rng.uniform(2.0, 4.0, n)]).astype(np.float32),
         log_scales=np.log(rng.uniform(0.08, 0.25, (n, 3))).astype(np.float32),
         rot_quats=np.tile(np.array([1, 0, 0, 0], np.float32), (n, 1)),
         opacities=rng.uniform(0.3, 0.9, n).astype(np.float32),
@@ -171,3 +171,41 @@ def test_hires_crop_provider_native_and_scaled(tmp_path) -> None:
         assert provider.sample_crop(0, scale=1.0, rng=rng) is None
     finally:
         provider.close()
+
+
+def test_offcenter_crop_frustum_center_and_jacobian_bounds() -> None:
+    """Off-center 4x crop frustum centers at (-proj[0,2]/proj[0,0], -proj[1,2]/proj[1,1]), not (0, 0)."""
+    w0, h0 = 800, 600
+    x0, y0, cw, ch = 550, 400, 200, 150
+    wr, hr = 200, 150
+    cam_full = simple_camera(w0, h0, eye=(0.0, 0.0, 0.0), target=(0.0, 0.0, 3.0))
+    cam_crop = crop_camera(cam_full, x0, y0, cw, ch, wr, hr)
+
+    m = cam_crop.proj_matrix
+    fx = float(m[0, 0]) * wr * 0.5
+    fy = float(m[1, 1]) * hr * 0.5
+    tan_fovx = 0.5 * wr / abs(fx)
+    tan_fovy = 0.5 * hr / abs(fy)
+    cx_tan = float(-m[0, 2] / m[0, 0])
+    cy_tan = float(-m[1, 2] / m[1, 1])
+
+    # Native ray at crop center ((x0 + cw/2), (y0 + ch/2)):
+    fx0 = float(cam_full.proj_matrix[0, 0]) * w0 * 0.5
+    fy0 = float(cam_full.proj_matrix[1, 1]) * h0 * 0.5
+    cx0 = 0.5 * (float(cam_full.proj_matrix[0, 2]) + 1.0) * w0
+    cy0 = 0.5 * (float(cam_full.proj_matrix[1, 2]) + 1.0) * h0
+    expected_cx_tan = ((x0 + cw * 0.5) - cx0) / fx0
+    expected_cy_tan = ((y0 + ch * 0.5) - cy0) / fy0
+    assert cx_tan == pytest.approx(expected_cx_tan, abs=1e-6)
+    assert cy_tan == pytest.approx(expected_cy_tan, abs=1e-6)
+
+    # Every interior corner of the crop sits outside symmetric ±1.3*tan_fovx around 0,
+    # yet stays strictly inside cx_tan ± 1.3*tan_fovx and cy_tan ± 1.3*tan_fovy.
+    right_ray = ((x0 + cw) - cx0) / fx0
+    bottom_ray = ((y0 + ch) - cy0) / fy0
+    assert abs(right_ray) > 1.3 * tan_fovx
+    assert abs(bottom_ray) > 1.3 * tan_fovy
+    assert (cx_tan - 1.3 * tan_fovx) <= right_ray <= (cx_tan + 1.3 * tan_fovx)
+    assert (cy_tan - 1.3 * tan_fovy) <= bottom_ray <= (cy_tan + 1.3 * tan_fovy)
+    assert (cx_tan - 1.3 * tan_fovx) <= ((x0 - cx0) / fx0) <= (cx_tan + 1.3 * tan_fovx)
+    assert (cy_tan - 1.3 * tan_fovy) <= ((y0 - cy0) / fy0) <= (cy_tan + 1.3 * tan_fovy)

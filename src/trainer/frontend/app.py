@@ -959,7 +959,8 @@ class TrainingLoop:
 
         self.crop_scales = parse_crop_scales(getattr(args, "crop_scales", "") or "")
         if any(s > 1.0 for s in self.crop_scales):
-            self.crop_provider = HiResCropProvider(scene.colmapScene, scene.width, scene.height)
+            self.crop_provider = HiResCropProvider(
+                scene.colmapScene, scene.width, scene.height, cache_capacity=3, workers=2)
             self.crop_rng = np.random.default_rng(int(getattr(args, "seed", 0)) + 7919)
             self.crop_from = int(getattr(args, "crop_from", 0) or 0)
             self.crop_center_bias = float(getattr(args, "crop_center_bias", 0.5))
@@ -1139,7 +1140,7 @@ class TrainingLoop:
         used_crop = False
         crop_provider = getattr(self, "crop_provider", None)
         if crop_provider is not None and context.step_number >= self.crop_from:
-            ahead = 3
+            ahead = 2
             if self.args.iters:
                 ahead = max(0, min(ahead, self.args.iters - context.step_number))
             crop_provider.prefetch([context.camera_index, *self.sampler.peek(ahead)])

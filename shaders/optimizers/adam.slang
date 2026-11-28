@@ -2,6 +2,7 @@
 
 // Adam optimizer step
 #include "../common/types.slang"
+#include "../common/math.slang"
 
 #include "common/execution.slang"
 
@@ -19,6 +20,10 @@ struct AdamConfig
     float bias_correction1;
     float bias_correction2;
     uint step;  // seeds bf16 stochastic rounding
+    float w_opacity;
+    float w_scale;
+    float w_needle;
+    float log_needle_ratio;
 };
 
 float adam_scalar(
@@ -114,6 +119,40 @@ void adamStep(
     if (any_bad) return;
 
     Gaussian3D g = gaussians[idx];
+    if (cfg.w_opacity > 0.0 || cfg.w_scale > 0.0 || cfg.w_needle > 0.0)
+    {
+        // FP32 per-splat-mean regularization (avoids int64 fixed-point truncation and inv_pixels scaling).
+        float inv_n = 1.0 / float(max(num_gaussians_counter[0], 1u));
+        if (cfg.w_opacity > 0.0)
+        {
+            float sig = sigmoid(g.opacity);
+            g_op += cfg.w_opacity * sig * (1.0 - sig) * inv_n;
+        }
+        if (cfg.w_scale > 0.0)
+        {
+            g_log_scale += cfg.w_scale * exp(g.log_scale) * inv_n;
+        }
+        if (cfg.w_needle > 0.0)
+        {
+            // 1D needle hinge: penalize s_max / s_mid > needle_ratio while leaving flat surfels
+            // (s_max ~ s_mid >> s_min) untouched.
+            float lx = g.log_scale.x, ly = g.log_scale.y, lz = g.log_scale.z;
+            uint hi = (lx >= ly && lx >= lz) ? 0u : ((ly >= lz) ? 1u : 2u);
+            uint mid = (hi == 0u) ? ((ly >= lz) ? 1u : 2u)
+                     : (hi == 1u) ? ((lx >= lz) ? 0u : 2u)
+                                  : ((lx >= ly) ? 0u : 1u);
+            float ls[3] = { lx, ly, lz };
+            float excess = (ls[hi] - ls[mid]) - cfg.log_needle_ratio;
+            if (excess > 0.0)
+            {
+                float d = cfg.w_needle * excess * inv_n;
+                float reg[3] = { 0.0, 0.0, 0.0 };
+                reg[hi] = d;
+                reg[mid] = -d;
+                g_log_scale += float3(reg[0], reg[1], reg[2]);
+            }
+        }
+    }
     AdamMoments s = loadAdamMoments(adam_state[idx]);
 
     g.mean = adam_vec3(g.mean, g_mean, s.mean_m, s.mean_v,
@@ -165,13 +204,15 @@ void adamStepRest(
     uniform uint rest_floats,
     uniform uint active_rest_floats,
     uniform uint max_splats,
-    uniform uint step)
+    uniform uint step,
+    uniform float w_sh_rest)
 {
     uint idx = dtid.x;
     if (idx >= num_gaussians_counter[0]) return;
     if (cluster_visible[idx / CLUSTER_SIZE] == 0u) return;
 
     float inv_pixels = 1.0 / max(pixels_per_step, 1.0);
+    float inv_n = 1.0 / float(max(num_gaussians_counter[0], 1u));
     uint rng = adamRoundingSeed(idx, step);
     uint active = min(active_rest_floats, rest_floats);
     uint fu = halfFeatUints(active);     // only the active coeff uints
@@ -187,12 +228,15 @@ void adamStepRest(
         {
             uint s = u * 2u + lane;
             if (s >= active) break;
+            float p_val = (lane == 0u) ? p_pair.x : p_pair.y;
             float g = ((lane == 0u) ? g_pair.x : g_pair.y) * inv_pixels;
             if (isnan(g) || isinf(g)) continue;
+            if (w_sh_rest > 0.0)
+                g += w_sh_rest * p_val * inv_n;
             float2 mv = loadRestMoments(adam_rest, s, idx, max_splats);
             float m = mv.x;
             float v = mv.y;
-            p_out[lane] = adam_scalar((lane == 0u) ? p_pair.x : p_pair.y, g, m, v, lr_rest, bias_correction1, bias_correction2);
+            p_out[lane] = adam_scalar(p_val, g, m, v, lr_rest, bias_correction1, bias_correction2);
             storeRestMoments(adam_rest, s, idx, max_splats, float2(m, max(v, SH_V_FLOOR)), rng);
         }
         features_rest[pbase + u] = packHalf2x(p_out[0], p_out[1]);

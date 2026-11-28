@@ -35,8 +35,13 @@ class MipFilter:
         self.num_cameras = 0
         self.filter_coef = 0.0
 
-    def set_cameras(self, cameras: list[Camera]) -> None:
-        """Upload the training cameras and the sqrt(0.2) / max_focal coefficient."""
+    def set_cameras(
+        self,
+        cameras: list[Camera],
+        effective_focal_scale: float = 1.0,
+        max_focal_cap: float = 0.0,
+    ) -> None:
+        """Upload the training cameras and the sqrt(0.2) / eff_focal coefficient."""
         data = np.zeros((len(cameras), _CAMERA_FLOATS), dtype=np.float32)
         max_focal = 0.0
         for i, camera in enumerate(cameras):
@@ -56,7 +61,10 @@ class MipFilter:
         buffer.copy_from_numpy(np.ascontiguousarray(data.reshape(-1).view(np.uint8)))
         self.cameras = buffer
         self.num_cameras = len(cameras)
-        self.filter_coef = float(np.sqrt(0.2) / max(max_focal, 1e-8))
+        eff_focal = max_focal * max(float(effective_focal_scale), 1.0)
+        if max_focal_cap > 0.0:
+            eff_focal = min(eff_focal, float(max_focal_cap))
+        self.filter_coef = float(np.sqrt(0.2) / max(eff_focal, 1e-8))
 
     def compute(self) -> None:
         """Recompute every live splat's filter size; run after each count change."""

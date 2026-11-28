@@ -42,8 +42,10 @@ float3x3 projectionJacobian(
 
     float limx = 1.3 * tan_fovx;
     float limy = 1.3 * tan_fovy;
-    float txtz = clamp(mean_vs.x / mean_vs.z, -limx, limx);
-    float tytz = clamp(mean_vs.y / mean_vs.z, -limy, limy);
+    float cx_tan = -view_to_clip[0][2] / view_to_clip[0][0];
+    float cy_tan = -view_to_clip[1][2] / view_to_clip[1][1];
+    float txtz = clamp(mean_vs.x / mean_vs.z, cx_tan - limx, cx_tan + limx);
+    float tytz = clamp(mean_vs.y / mean_vs.z, cy_tan - limy, cy_tan + limy);
 
     return float3x3(
         fx / mean_vs.z, 0.0, -fx * txtz / mean_vs.z,

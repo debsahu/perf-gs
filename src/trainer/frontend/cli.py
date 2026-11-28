@@ -127,8 +127,29 @@ def build_parser() -> argparse.ArgumentParser:
     _shared(parser, "prune_blend_from")
     _shared(parser, "reset_every")
     parser.add_argument("--opacity-reg", type=float,
-                        default=RegularizationConfig.opacity_weight)
-    parser.add_argument("--scale-reg", type=float, default=RegularizationConfig.scale_weight)
+                        default=RegularizationConfig.opacity_weight,
+                        help="FP32 per-splat-mean opacity regularization weight applied inside adamStep "
+                             "(breaking change vs earlier int64/per-pixel path: roughly WxH stronger; "
+                             "typical values 0.05-0.25). Default 0 = off.")
+    parser.add_argument("--scale-reg", type=float, default=RegularizationConfig.scale_weight,
+                        help="FP32 per-splat-mean scale regularization weight applied inside adamStep "
+                             "(breaking change vs earlier int64/per-pixel path: roughly WxH stronger). "
+                             "Default 0 = off.")
+    parser.add_argument("--needle-reg", type=float, default=RegularizationConfig.needle_weight,
+                        help="1D needle aspect-ratio hinge weight on s_max / s_mid > --needle-ratio "
+                             "(penalizes hairline needles without crushing flat surfels). Default 0 = off.")
+    parser.add_argument("--needle-ratio", type=float, default=RegularizationConfig.needle_ratio,
+                        help="threshold s_max / s_mid above which --needle-reg activates (default 10.0).")
+    parser.add_argument("--sh-rest-reg", type=float, default=RegularizationConfig.sh_rest_weight,
+                        help="FP32 L2 decay weight on higher-order SH bands (1-3). Default 0 = off.")
+    parser.add_argument("--crop-scales", type=str, default="",
+                        help="comma-separated multi-scale virtual crop zooms from native high-res photos, e.g. '1,2,4'. Empty = off.")
+    parser.add_argument("--crop-from", type=int, default=0,
+                        help="first iteration to sample zoomed (>1x) virtual crops (default 0).")
+    parser.add_argument("--crop-center-bias", type=float, default=0.5,
+                        help="probability of center-biased vs uniform crop placement in [0, 1] (default 0.5).")
+    parser.add_argument("--final-prune-opacity", type=float, default=0.0,
+                        help="final opacity floor prune after training loop before eval/PLY export (0 = off).")
     parser.add_argument("--w-alpha", type=float, default=LossConfig.alpha_weight,
                     help="alpha loss weight; set > 0 for RGBA targets (e.g. 1.0)")
     parser.add_argument("--masks", type=str, default=None,
@@ -335,6 +356,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mip-kernel-size", type=float, default=0.1,
                     help="Mip-Splatting 2D low-pass dilation (mip canonical 0.1). Only used "
                          "with --mip-splatting; vanilla uses 0.3 with no compensation.")
+    parser.add_argument("--mip-max-focal", type=float, default=RasterConfig.mip_max_focal,
+                    help="Cap focal length used for Mip-Splatting 3D filter (0 = auto). Prevents 48MP filter collapse into sensor noise.")
     _shared(parser, "sh_degree")
     _shared(parser, "sh_band_interval")
     parser.add_argument("--sample-mode", type=str, default="sadgs", choices=["ours", "sadgs"],

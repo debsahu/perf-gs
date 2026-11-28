@@ -20,6 +20,7 @@ class ColmapImageEntry:
     camera: Camera
     # The image's own (COLMAP camera) size; views are stretched to the training size per axis.
     native_size: tuple[int, int] | None = None
+    native_camera: Camera | None = None
 
 
 @dataclass
@@ -29,6 +30,7 @@ class ColmapDataset:
     initial_points: dict[str, np.ndarray]
     scene_extent: float = 1.0              # bounding sphere radius
     downsample: int = 1
+    native_image_dir: Path | None = None
 
 
 def _quat_wxyz_to_rotmat(q: np.ndarray) -> np.ndarray:
@@ -322,9 +324,19 @@ def load_colmap(
             proj_matrix=proj.astype(np.float32),
             image_size=(width, height),
         )
+        nat_w, nat_h = int(cam["width"]), int(cam["height"])
+        nat_proj = _projection_matrix(
+            fx=cam["fx"], fy=cam["fy"], cx=cam["cx"], cy=cam["cy"],
+            width=nat_w, height=nat_h,
+        )
+        native_camera = Camera(
+            view_matrix=view.astype(np.float32),
+            proj_matrix=nat_proj.astype(np.float32),
+            image_size=(nat_w, nat_h),
+        )
         image_entries.append(ColmapImageEntry(
             image_id=rec["image_id"], image_name=rec["name"], camera=camera,
-            native_size=(int(cam["width"]), int(cam["height"])),
+            native_size=(nat_w, nat_h), native_camera=native_camera,
         ))
 
     n = pts3d.shape[0]
@@ -362,12 +374,15 @@ def load_colmap(
     cam_centroid = cam_positions.mean(axis=0)
     scene_extent = float(np.linalg.norm(cam_positions - cam_centroid, axis=1).max()) * 1.1
 
+    native_img_dir = (scene_dir / "images") if (scene_dir / "images").is_dir() else img_dir
+
     return ColmapDataset(
         images=image_entries,
         image_dir=img_dir,
         initial_points=initial_points,
         scene_extent=scene_extent,
         downsample=downsample,
+        native_image_dir=native_img_dir,
     )
 
 

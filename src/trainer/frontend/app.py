@@ -34,7 +34,8 @@ from trainer.config.config import (
 )
 from trainer.config.config_types import DensificationMode, LearningRateRecipe
 from trainer.config.resolve import RunConfig, shader_specialization
-from trainer.config.validation import validate_training_config
+from trainer.config.validation import parse_crop_scales, validate_training_config
+from trainer.data.hires_crops import HiResCropProvider, select_crop_scale
 from trainer.data.parallel import map_ordered
 from trainer.data.targets import CompressedTargetViews, TargetDataset
 from trainer.frontend.cli import parse_args
@@ -305,6 +306,7 @@ class TrainingApplication:
             return
         
         self._memory_summary = self._report_memory()
+        self._apply_final_opacity_prune()
         self._training_runtime.artifacts.log_json.write(
             json.dumps({"event": "training_memory", **self._memory_summary}) + "\n")
 
@@ -469,8 +471,45 @@ class TrainingApplication:
         require_geometry(self.args, self.pipeline, getattr(self, "priors", None))
         strength = getattr(self.args, "lens_strength", None)
         self._pipeline.rasterizer.natural_vignetting = self.args.natural_vignetting if strength is None else strength
-        self._pipeline.mip_filter.set_cameras(
-            [scene.colmapScene.images[i].camera for i in scene.train_indices])
+        train_entries = [scene.colmapScene.images[i] for i in scene.train_indices]
+        train_cams = [e.camera for e in train_entries]
+        crop_scales = parse_crop_scales(getattr(self.args, "crop_scales", "") or "")
+        max_scale = max(crop_scales) if crop_scales else 1.0
+        max_native_ratio = max(
+            (min((e.native_camera or e.camera).image_size[0] / float(scene.width),
+                 (e.native_camera or e.camera).image_size[1] / float(scene.height))
+             for e in train_entries),
+            default=1.0,
+        )
+        achievable_max_scale = min(max_scale, max_native_ratio)
+        if achievable_max_scale <= 1.01:
+            achievable_max_scale = 1.0
+        max_focal_cap = float(self._config.raster.mip_max_focal)
+        eff_scale = achievable_max_scale if max_focal_cap > 0.0 else min(achievable_max_scale, 2.0)
+        if eff_scale > 1.0 or max_focal_cap > 0.0:
+            self._pipeline.mip_filter.set_cameras(
+                train_cams, effective_focal_scale=eff_scale, max_focal_cap=max_focal_cap)
+        else:
+            self._pipeline.mip_filter.set_cameras(train_cams)
+
+    def _apply_final_opacity_prune(self) -> None:
+        """Compact away low-opacity splats produced by regularization after growth stops."""
+        thresh = float(getattr(self.args, "final_prune_opacity", 0.0) or 0.0)
+        if thresh <= 0.0 or getattr(self.args, "profile_run", False):
+            return
+        pipeline = self._pipeline
+        before = pipeline.primitives.count()
+        pipeline.densify_stats.clear()
+        cfg = replace(self._config.densify, t_opacity=thresh)
+        pipeline.simple_densifier.run(
+            cfg, grad_thresh=1e30, allow_scale_prune=False, min_blend_weight=0.0,
+        )
+        pipeline.runtime.wait_for_idle()
+        after = pipeline.primitives.count()
+        if pipeline.raster_config.mip_enabled:
+            pipeline.mip_filter.compute()
+            pipeline.runtime.wait_for_idle()
+        print(f"[final-prune] pruned opacity < {thresh:g}: {before:,} -> {after:,} splats", flush=True)
 
     def _plan_memory(self, scene: SceneContext, session: Any) -> int:
         """Fit splat capacity to the VRAM budget and return it.
@@ -928,6 +967,24 @@ class TrainingLoop:
         self.stbn_sampler = (StbnSampler(pipeline.stbn_config, pipeline.stbn_slices)
                              if pipeline.stbn_config.enabled else None)
 
+        self.crop_scales = parse_crop_scales(getattr(args, "crop_scales", "") or "")
+        if any(s > 1.0 for s in self.crop_scales):
+            self.crop_provider = HiResCropProvider(
+                scene.colmapScene, scene.width, scene.height,
+                cache_capacity=3, workers=2,
+                load_alpha=bool(getattr(args, "w_alpha", 0.0) > 0.0))
+            self.crop_rng = np.random.default_rng(int(getattr(args, "seed", 0)) + 7919)
+            self.crop_from = int(getattr(args, "crop_from", 0) or 0)
+            self.crop_center_bias = float(getattr(args, "crop_center_bias", 0.5))
+            print(f"[hires-crops] enabled scales={self.crop_scales} from iter {self.crop_from} "
+                  f"(center_bias={self.crop_center_bias:.2f})", flush=True)
+        else:
+            self.crop_provider = None
+            self.crop_rng = None
+            self.crop_from = 0
+            self.crop_center_bias = 0.5
+        self._step_camera = None
+
         self.training_step = 0
         self.gaussian_count = scene.initial_gaussian_count
         self.eval_time_total = 0.0
@@ -981,6 +1038,9 @@ class TrainingLoop:
                     break
         except RunStopped:
             pass
+        finally:
+            if getattr(self, "crop_provider", None) is not None:
+                self.crop_provider.close()
 
         return self._complete_training_loop()
 
@@ -1079,6 +1139,7 @@ class TrainingLoop:
         )
 
     def _prepare_iteration(self, context: IterationContext) -> None:
+        self._step_camera = None
         prefetch = getattr(self.target_textures, "prefetch", None)
         if prefetch is not None:
             # Compressed targets: keep this view and decode the sampler's next draws ahead.
@@ -1088,7 +1149,36 @@ class TrainingLoop:
             if self.args.iters:
                 ahead = max(0, min(ahead, self.args.iters - context.step_number))
             prefetch([context.camera_index, *self.sampler.peek(ahead)])
-        self.runtime.pipeline.targets.select(self.target_textures[context.camera_index])
+        used_crop = False
+        crop_provider = getattr(self, "crop_provider", None)
+        if crop_provider is not None and context.step_number >= self.crop_from:
+            ahead = 2
+            if self.args.iters:
+                ahead = max(0, min(ahead, self.args.iters - context.step_number))
+            crop_provider.prefetch([context.camera_index, *self.sampler.peek(ahead)])
+            vars_ctx = context.iteration_contextual_variables.densification_variables
+            eligible = (
+                (vars_ctx is None or vars_ctx.structure_tensor_texture is None)
+                and context.step_number not in self.image_prune_steps
+                and not (context.events.log or context.events.preview)
+            )
+            if eligible:
+                scale = select_crop_scale(
+                    self.crop_scales,
+                    context.step_number,
+                    self.crop_from,
+                    int(self.args.iters or 0),
+                    self.crop_rng,
+                )
+                if scale > 1.0:
+                    sampled = crop_provider.sample_crop(
+                        context.camera_index, scale, self.crop_rng, self.crop_center_bias)
+                    if sampled is not None:
+                        self._step_camera, crop_rgba = sampled
+                        self.runtime.pipeline.targets.select(crop_rgba)
+                        used_crop = True
+        if not used_crop:
+            self.runtime.pipeline.targets.select(self.target_textures[context.camera_index])
         geometry = getattr(self.runtime.pipeline, "geometry", None)
         if geometry is not None:
             step = context.step_number
@@ -1116,9 +1206,20 @@ class TrainingLoop:
 
     def _execute_training_step(self, context: IterationContext) -> None:
         pipeline = self.runtime.pipeline
+        cam = self._step_camera if getattr(self, "_step_camera", None) is not None else context.camera_entry.camera
+        contextual = context.iteration_contextual_variables
+        if getattr(self, "_step_camera", None) is not None and contextual.densification_variables is not None:
+            # Magnified crops amplify per-splat pixel grads/blend weights; exclude them from full-frame densify stats.
+            contextual = replace(
+                contextual,
+                densification_variables=replace(
+                    contextual.densification_variables,
+                    track_screen_grad=False,
+                    track_blend_weight=False,
+                ),
+            )
         with self.instrumentation.step(context, pipeline, self.runtime.queue_limiter):
-            pipeline.train_step(context.camera_entry.camera, lrs=context.learning_rates,
-                                contextual=context.iteration_contextual_variables)
+            pipeline.train_step(cam, lrs=context.learning_rates, contextual=contextual)
         self.runtime.queue_limiter.record(pipeline.last_submit_id)
         if context.step_number % self.args.stream_every == 0:
             self.runtime.viewer.push_snapshot(pipeline)

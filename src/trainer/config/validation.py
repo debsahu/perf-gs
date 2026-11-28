@@ -118,6 +118,24 @@ def validate_training_config(args: argparse.Namespace, *, n_cams: int, n_train: 
     final_prune = float(getattr(args, "final_prune_opacity", 0.0) or 0.0)
     if not (0.0 <= final_prune < 1.0 and math.isfinite(final_prune)):
         raise ConfigError(f"--final-prune-opacity must be in [0, 1), got {final_prune}.")
+    prune_clearance = float(getattr(args, "prune_cam_clearance", 0.0) or 0.0)
+    if not (prune_clearance >= 0.0 and math.isfinite(prune_clearance)):
+        raise ConfigError(f"--prune-cam-clearance must be finite and >= 0, got {prune_clearance}.")
+    prune_min_views = int(getattr(args, "prune_min_views", 0) or 0)
+    if prune_min_views < 0:
+        raise ConfigError(f"--prune-min-views must be >= 0, got {prune_min_views}.")
+    prune_haze_ang = float(getattr(args, "prune_haze_ang", 0.0) or 0.0)
+    if not (prune_haze_ang >= 0.0 and math.isfinite(prune_haze_ang)):
+        raise ConfigError(f"--prune-haze-ang must be finite and >= 0, got {prune_haze_ang}.")
+    prune_haze_opa = float(getattr(args, "prune_haze_opacity", 0.35) or 0.0)
+    if not (0.0 < prune_haze_opa <= 1.0 and math.isfinite(prune_haze_opa)):
+        raise ConfigError(f"--prune-haze-opacity must be in (0, 1], got {prune_haze_opa}.")
+    prune_max_ang = float(getattr(args, "prune_max_ang", 0.0) or 0.0)
+    if not (prune_max_ang >= 0.0 and math.isfinite(prune_max_ang)):
+        raise ConfigError(f"--prune-max-ang must be finite and >= 0, got {prune_max_ang}.")
+    floater_min_opa = float(getattr(args, "floater_prune_min_opacity", 0.0) or 0.0)
+    if not (0.0 <= floater_min_opa < 1.0 and math.isfinite(floater_min_opa)):
+        raise ConfigError(f"--floater-prune-min-opacity must be in [0, 1), got {floater_min_opa}.")
     crop_spec = str(getattr(args, "crop_scales", "") or "")
     try:
         crop_scales = parse_crop_scales(crop_spec)

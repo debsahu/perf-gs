@@ -17,6 +17,7 @@ import numpy as np
 import slangpy as spy
 
 from trainer.backend.compute.device import dispatch_groups_x
+from trainer.backend.densify.floater_prune import prune_floaters
 from trainer.backend.densify.removal import accumulate_removal_cost, prune_by_removal_cost
 from trainer.backend.densify.structure_tensor import StructureTensor
 from trainer.backend.memory.budget import GIB, available_bytes, fit_capacity
@@ -955,6 +956,21 @@ class TrainingLoop:
             range(growth_end + 1, growth_end + score_steps + 1)
             if args.final_splat_fraction < 1 and self.densify_mode != DensificationMode.NONE
             else range(0))
+        floater_enabled = any((
+            float(getattr(args, "prune_cam_clearance", 0.0) or 0.0) > 0.0,
+            int(getattr(args, "prune_min_views", 0) or 0) > 0,
+            float(getattr(args, "prune_haze_ang", 0.0) or 0.0) > 0.0,
+            float(getattr(args, "prune_max_ang", 0.0) or 0.0) > 0.0,
+            float(getattr(args, "floater_prune_min_opacity", 0.0) or 0.0) > 0.0,
+        ))
+        self.floater_prune_steps: set[int] = set()
+        if floater_enabled:
+            post_start = (self.image_prune_steps.stop - 1) if len(self.image_prune_steps) > 0 else (growth_end + 1)
+            self.floater_prune_steps.add(post_start)
+            if schedule_steps > 0:
+                mid = post_start + (schedule_steps - post_start) // 2
+                if schedule_steps - mid >= 1000:
+                    self.floater_prune_steps.add(mid)
         self.deferred_morton = False
         self.stop_reason = None
         if config.schedule.until_convergence:
@@ -1265,6 +1281,31 @@ class TrainingLoop:
                 self.deferred_morton |= morton_due
                 morton_due = False
             self.runtime.queue_limiter.record(pipeline.last_submit_id)
+
+        if step in self.floater_prune_steps:
+            train_cams = [self.scene.colmapScene.images[i].camera for i in self.scene.train_indices]
+            fstats = prune_floaters(
+                pipeline,
+                train_cams,
+                cam_clearance=float(getattr(self.args, "prune_cam_clearance", 0.0) or 0.0) * float(self.scene.colmapScene.scene_extent),
+                min_views=int(getattr(self.args, "prune_min_views", 0) or 0),
+                haze_ang_scale=float(getattr(self.args, "prune_haze_ang", 0.0) or 0.0),
+                haze_opacity=float(getattr(self.args, "prune_haze_opacity", 0.35) or 0.35),
+                max_ang_scale=float(getattr(self.args, "prune_max_ang", 0.0) or 0.0),
+                min_opacity=float(getattr(self.args, "floater_prune_min_opacity", 0.0) or 0.0),
+                z_near=max(float(pipeline.raster_config.z_near_cull), 0.05),
+            )
+            self.gaussian_count = fstats["final_count"]
+            print(
+                f"[floater-prune] iter {step}: {fstats['pre_count']:,} -> {fstats['final_count']:,} "
+                f"(drop={fstats['dropped']:,}: near={fstats.get('near', 0):,}, vis={fstats.get('vis', 0):,}, "
+                f"haze={fstats.get('haze', 0):,}, giant={fstats.get('giant', 0):,}, "
+                f"opa={fstats.get('opacity', 0):,}, cap_skip={fstats.get('skipped_over_cap', 0)})",
+                flush=True,
+            )
+            if fstats["dropped"] > 0:
+                morton_due = True
+                mip_due |= pipeline.raster_config.mip_enabled
 
         if morton_due:
             pipeline.morton.reorder(

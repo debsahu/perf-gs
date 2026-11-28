@@ -150,6 +150,18 @@ def build_parser() -> argparse.ArgumentParser:
                         help="probability of center-biased vs uniform crop placement in [0, 1] (default 0.5).")
     parser.add_argument("--final-prune-opacity", type=float, default=0.0,
                         help="final opacity floor prune after training loop before eval/PLY export (0 = off).")
+    parser.add_argument("--prune-cam-clearance", type=float, default=0.0,
+                        help="prune splats closer than this fraction of scene_extent to any training camera center (0 = off).")
+    parser.add_argument("--prune-min-views", type=int, default=0,
+                        help="prune splats visible in fewer than N training views during post-densify floater prune (0 = off).")
+    parser.add_argument("--prune-haze-ang", type=float, default=0.0,
+                        help="prune low-opacity haze splats with s_max / min_cam_dist above this threshold (0 = off).")
+    parser.add_argument("--prune-haze-opacity", type=float, default=0.35,
+                        help="opacity ceiling for --prune-haze-ang haze removal (default 0.35).")
+    parser.add_argument("--prune-max-ang", type=float, default=0.0,
+                        help="prune any splat with s_max / min_cam_dist above this threshold regardless of opacity (0 = off).")
+    parser.add_argument("--floater-prune-min-opacity", type=float, default=0.0,
+                        help="in-loop floater prune opacity floor while healing steps remain (0 = off).")
     parser.add_argument("--w-alpha", type=float, default=LossConfig.alpha_weight,
                     help="alpha loss weight; set > 0 for RGBA targets (e.g. 1.0)")
     parser.add_argument("--masks", type=str, default=None,

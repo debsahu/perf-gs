@@ -20,6 +20,7 @@ from trainer.frontend.settings import (
     Setting,
     TrainingSetup,
     group_settings,
+    OPTIONAL_PATHS,
 )
 from trainer.frontend.viewer.session import (
     KIND_IMAGES,
@@ -78,6 +79,15 @@ class Actions:
     # result
     export: Callable[[], None] = lambda: None
     reveal_export: Callable[[], None] | None = None
+    # optional input pickers
+    pick_init_ply: Callable[[], None] = lambda: None
+    clear_init_ply: Callable[[], None] = lambda: None
+    pick_masks: Callable[[], None] = lambda: None
+    clear_masks: Callable[[], None] = lambda: None
+    pick_normal_dir: Callable[[], None] = lambda: None
+    clear_normal_dir: Callable[[], None] = lambda: None
+    pick_depth_dir: Callable[[], None] = lambda: None
+    clear_depth_dir: Callable[[], None] = lambda: None
     # pending confirmations (one at a time, resolved by the section that owns it)
     confirm: Callable[[], None] = lambda: None
     confirm_alt: Callable[[], None] = lambda: None
@@ -348,17 +358,20 @@ def result_section(panel: Panel, view: View, actions: Actions) -> None:
     inline_error(panel, lambda: view.result_error, title="Export failed")
 
 
-RUN_SETTINGS = ("preset", "iters")
+RUN_SETTINGS = ("preset", "iters", "appearance_mode", "floater_suppression")
 
 
 def configuration_section(panel: Panel, view: View, setup: TrainingSetup, *,
                           show_all: Callable[[], bool],
-                          toggle_all: Callable[[bool], None]) -> None:
+                          toggle_all: Callable[[bool], None],
+                          actions: Actions | None = None) -> None:
     """Detailed settings for the next run; the main controls sit beside Start Training."""
     def available() -> bool:
         return view.show_run_settings
 
     panel.checkbox("Advanced training settings", show_all, toggle_all, visible=available)
+    if actions is not None:
+        _optional_inputs_section(panel, view, setup, actions, visible=lambda: available() and show_all())
     for group_key, title in GROUPS:
         settings = [s for s in group_settings(group_key) if s.setting_name not in RUN_SETTINGS]
         if settings:
@@ -366,6 +379,38 @@ def configuration_section(panel: Panel, view: View, setup: TrainingSetup, *,
                                visible=lambda: available() and show_all()):
                 for setting in settings:
                     _setting_widget(panel, view, setup, setting)
+
+
+def _optional_inputs_summary(setup: TrainingSetup) -> str:
+    count = sum(1 for key in OPTIONAL_PATHS if setup.get_path(key))
+    return "none" if count == 0 else f"{count} set"
+
+
+def _optional_inputs_section(panel: Panel, view: View, setup: TrainingSetup,
+                             actions: Actions, *, visible: Callable[[], bool]) -> None:
+    """Optional seed PLY, loss-mask folder, and normal/depth prior folder pickers."""
+    specs = (
+        ("init_ply", "  seed PLY", "Choose seed PLY...", "Clear seed PLY",
+         actions.pick_init_ply, actions.clear_init_ply),
+        ("masks", "  loss masks", "Choose masks folder...", "Clear masks",
+         actions.pick_masks, actions.clear_masks),
+        ("normal_dir", "  normal priors", "Choose normals folder...", "Clear normals",
+         actions.pick_normal_dir, actions.clear_normal_dir),
+        ("depth_dir", "  depth priors", "Choose depth folder...", "Clear depth",
+         actions.pick_depth_dir, actions.clear_depth_dir),
+    )
+
+    def editable() -> bool:
+        return view.can_configure
+
+    with panel.section("OPTIONAL INPUTS",
+                       label=titled("OPTIONAL INPUTS", lambda: _optional_inputs_summary(setup)),
+                       visible=visible):
+        for key, row_label, pick_label, clear_label, on_pick, on_clear in specs:
+            path_row(panel, row_label, lambda k=key: setup.get_path(k) or "not set")
+            panel.button(pick_label, on_pick, enabled=editable)
+            panel.button(clear_label, on_clear, enabled=editable,
+                         visible=lambda k=key: bool(setup.get_path(k)))
 
 
 def _group_summary(setup: TrainingSetup, settings: Sequence[Setting]) -> str:

@@ -61,7 +61,7 @@ class TrainingHub:
             if source.exists():
                 stat = source.stat()
                 stamps.append((source, stat.st_size, stat.st_mtime_ns))
-        return path, args.width, args.height, args.downsample, args.init_opacity, tuple(stamps)
+        return path, args.width, args.height, args.downsample, args.init_opacity, args.init_ply, tuple(stamps)
 
     def _cached_colmap(self, scene_dir: str) -> ColmapDataset | None:
         if self._scene_cache is not None:
@@ -158,6 +158,13 @@ class TrainingHub:
                 self._hub_export_ply()
             elif command == "reveal":
                 self._hub_reveal_export()
+            elif command in (
+                "pick_init_ply", "clear_init_ply",
+                "pick_masks", "clear_masks",
+                "pick_normal_dir", "clear_normal_dir",
+                "pick_depth_dir", "clear_depth_dir",
+            ):
+                self._hub_handle_optional_input(command)
             elif command == "configure_next_run" and state.snapshot().can_restart_training:
                 scene = self._cached_colmap(state.scene_dir)
                 if scene is None:
@@ -211,6 +218,53 @@ class TrainingHub:
             return
         self._hub_clear_session(notify=False)
         self._hub_load_dataset(path)
+
+    def _hub_handle_optional_input(self, command: str) -> None:
+        """Pick or clear optional init PLY, loss mask folder, or normal/depth prior folder."""
+        from slangpy import platform
+
+        state = self.app._viewer.state
+        dest_map = {
+            "pick_init_ply": ("init_ply", "seed PLY"),
+            "clear_init_ply": ("init_ply", "seed PLY"),
+            "pick_masks": ("masks", "masks folder"),
+            "clear_masks": ("masks", "masks folder"),
+            "pick_normal_dir": ("normal_dir", "normals folder"),
+            "clear_normal_dir": ("normal_dir", "normals folder"),
+            "pick_depth_dir": ("depth_dir", "depth folder"),
+            "clear_depth_dir": ("depth_dir", "depth folder"),
+        }
+        dest, label = dest_map[command]
+        if command.startswith("clear_"):
+            state.setup.set_path(dest, None)
+            if dest == "init_ply":
+                self.app.args.init_ply = None
+                if state.scene_dir:
+                    self._hub_preview_scene(state.scene_dir)
+            state.notify(f"Cleared {label}", OK)
+            return
+
+        call_ui = self.app._viewer.call_on_main_thread
+        try:
+            if dest == "init_ply":
+                filters = [platform.FileDialogFilter("Point cloud PLY", "*.ply")]
+                selected = call_ui(lambda: platform.open_file_dialog(filters))
+            else:
+                selected = call_ui(platform.choose_folder_dialog)
+        except (AttributeError, OSError, RuntimeError):
+            state.notify(
+                f"Picker unavailable. Pass --{dest.replace('_', '-')} via CLI.",
+                WARN,
+            )
+            return
+        if not selected:
+            return
+        resolved = state.setup.set_path(dest, str(selected))
+        if dest == "init_ply":
+            self.app.args.init_ply = resolved
+            if state.scene_dir:
+                self._hub_preview_scene(state.scene_dir)
+        state.notify(f"Set {label}: {Path(resolved).name}", OK)
 
     def _hub_load_dataset(self, path: str) -> None:
         """INSPECTING -> detected -> (LOADING) -> READY / ERROR."""
@@ -484,6 +538,7 @@ class TrainingHub:
                 height=self.app.args.height,
                 downsample=self.app.args.downsample,
                 init_opacity=self.app.args.init_opacity,
+                init_ply=self.app.args.init_ply,
             )
             shown = self.app.viewer.preview_points(dataset.initial_points)
             self._scene_cache = self._colmap_key(scene_dir, dataset), dataset

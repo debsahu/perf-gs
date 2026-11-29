@@ -31,6 +31,7 @@ from trainer.frontend.viewer.ui.components import (
     notice_line,
 )
 from trainer.frontend.viewer.ui.sections import (
+    RUN_SETTINGS,
     Actions,
     CameraControls,
     configuration_section,
@@ -53,7 +54,9 @@ def _actions(recorder: Recorder) -> Actions:
     names = ("install_tools", "reconstruct", "new_dataset", "configure_next_run", "back_to_result",
              "start_training", "restart_training", "pause", "resume", "stop",
              "export", "confirm", "confirm_alt", "cancel",
-             "clear_log", "browse", "reveal_export")
+             "clear_log", "browse", "reveal_export",
+             "pick_init_ply", "clear_init_ply", "pick_masks", "clear_masks",
+             "pick_normal_dir", "clear_normal_dir", "pick_depth_dir", "clear_depth_dir")
     kwargs = {name: recorder.action(name) for name in names}
     kwargs["select_matcher"] = recorder.action("select_matcher")
     kwargs["set_recon_cuda"] = recorder.action("set_recon_cuda")
@@ -77,7 +80,8 @@ def build(session: Session, which: str = "all"):
     if which in ("all", "configuration"):
         configuration_section(panel, view, session.setup,
                               show_all=lambda: view.show_all_config,
-                              toggle_all=session.toggle_config_detail)
+                              toggle_all=session.toggle_config_detail,
+                              actions=actions)
     if which in ("all", "loss"):
         loss_section(panel, view)
     if which in ("all", "diagnostics"):
@@ -220,7 +224,13 @@ def test_start_training_is_the_primary_action_on_a_ready_dataset() -> None:
     panel, view, recorder = build(session, "training")
     ready(session)
     view.sample()
-    assert panel.screen().splitlines()[:3] == ["Preset", "Iterations", "Start Training"]
+    assert panel.screen().splitlines()[:5] == [
+        "Preset",
+        "Iterations",
+        "Appearance compensation",
+        "Floater suppression",
+        "Start Training",
+    ]
     button = panel.find("Start Training")
     assert button.shown and button.enabled
     button.click()
@@ -506,10 +516,41 @@ def test_every_parameter_says_what_it_does() -> None:
     view.sample()
     screen = panel.screen()
     for setting in SETTINGS:
-        if setting.setting_name in ("iters", "preset"):
+        if setting.setting_name in RUN_SETTINGS:
             assert setting.caption.capitalize() in screen
         else:
             assert setting.about and setting.about in screen, setting.setting_name
+
+
+def test_fork_quick_controls_and_optional_input_pickers() -> None:
+    session = _session()
+    ready(session)
+    panel, view, recorder = build(session, "configuration")
+    view.sample()
+    app_combo = panel.only("combo", caption="Appearance compensation")
+    fs_combo = panel.only("combo", caption="Floater suppression")
+    assert app_combo.shown and app_combo.enabled
+    assert fs_combo.shown and fs_combo.enabled
+    app_combo.change(1)
+    fs_combo.change(1)
+    assert session.setup.get("appearance_mode") == "ppisp"
+    assert session.setup.get("floater_suppression") == "med"
+    assert session.setup.get("opacity_reg") == 0.008
+
+    session.toggle_config_detail(True)
+    view.sample()
+    optional = next(w for w in panel.of("section") if w.label.startswith("OPTIONAL INPUTS"))
+    assert optional.shown
+    panel.find("Choose seed PLY...").click()
+    panel.find("Choose masks folder...").click()
+    panel.find("Choose normals folder...").click()
+    panel.find("Choose depth folder...").click()
+    assert recorder.names == [
+        "pick_init_ply",
+        "pick_masks",
+        "pick_normal_dir",
+        "pick_depth_dir",
+    ]
 
 
 def test_a_parameter_edit_updates_the_next_run() -> None:

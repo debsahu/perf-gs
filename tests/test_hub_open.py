@@ -228,3 +228,49 @@ def test_startup_opens_an_explicit_scene_once(scene, monkeypatch):
     monkeypatch.setattr(hub, "_hub_choose_scene", lambda tools: None)
     hub.run()
     assert loaded == ([scene] if scene else [])
+
+
+def test_hub_optional_input_pickers_and_clear_commands(monkeypatch):
+    state, hub = hub_for_one_request(monkeypatch)
+    monkeypatch.setattr(platform, "open_file_dialog", lambda filters: "seed_points.ply")
+    monkeypatch.setattr(platform, "choose_folder_dialog", lambda: "selected_dir")
+    repreviewed = []
+    monkeypatch.setattr(hub, "_hub_preview_scene", repreviewed.append)
+    state.dataset_ready(DatasetInfo(path="scene", scene_dir="scene"))
+
+    for pick_cmd, dest, expected in (
+        ("pick_init_ply", "init_ply", "seed_points.ply"),
+        ("pick_masks", "masks", "selected_dir"),
+        ("pick_normal_dir", "normal_dir", "selected_dir"),
+        ("pick_depth_dir", "depth_dir", "selected_dir"),
+    ):
+        state, hub = hub_for_one_request(monkeypatch)
+        monkeypatch.setattr(hub, "_hub_preview_scene", repreviewed.append)
+        state.dataset_ready(DatasetInfo(path="scene", scene_dir="scene"))
+        state.request(pick_cmd)
+        hub._hub_choose_scene(None)
+        assert state.setup.get_path(dest) == expected
+
+    assert repreviewed == ["scene"]
+    assert state.setup.get("depth_loss_weight") == 1.0
+
+    state2, hub2 = hub_for_one_request(monkeypatch)
+    state2.dataset_ready(DatasetInfo(path="scene", scene_dir="scene"))
+    state2.setup.set_path("init_ply", "seed_points.ply")
+    state2.setup.set_path("masks", "m/")
+    state2.setup.set_path("normal_dir", "n/")
+    state2.setup.set_path("depth_dir", "d/")
+    hub2.app.args.init_ply = "seed_points.ply"
+    for clear_cmd, dest in (
+        ("clear_init_ply", "init_ply"),
+        ("clear_masks", "masks"),
+        ("clear_normal_dir", "normal_dir"),
+        ("clear_depth_dir", "depth_dir"),
+    ):
+        state2, inner_hub = hub_for_one_request(monkeypatch) if False else (state2, hub2)
+        inner_hub.app._viewer.is_alive = lambda seq=iter((True, False)): next(seq)
+        monkeypatch.setattr(inner_hub, "_hub_preview_scene", repreviewed.append)
+        state2.request(clear_cmd)
+        inner_hub._hub_choose_scene(None)
+        assert state2.setup.get_path(dest) is None
+    assert hub2.app.args.init_ply is None

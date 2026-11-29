@@ -57,7 +57,7 @@ def _build_real_panel(device) -> Panel:
     sections_module.result_section(panel, view, actions)
     sections_module.configuration_section(
         panel, view, session.setup,
-        show_all=lambda: True, toggle_all=lambda: None)
+        show_all=lambda: True, toggle_all=lambda: None, actions=actions)
     return panel
 
 

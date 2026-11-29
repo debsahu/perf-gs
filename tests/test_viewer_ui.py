@@ -500,6 +500,63 @@ def test_choice_settings_round_trip_through_the_combo_index():
     assert setup.get("sh_degree") == choices[0]
 
 
+def test_choosing_floater_suppression_matches_cli_and_restores_defaults():
+    from trainer.config.validation import validate_training_config
+
+    setup = TrainingSetup()
+    fs = SETTINGS_MAP["floater_suppression"]
+    assert fs.choices == ("none", "med", "strong")
+
+    setup.set_index("floater_suppression", fs.choice_index("med"))
+    cli_med = build_parser().parse_args(["--floater-suppression", "med"])
+    assert setup.values() == {s.setting_name: getattr(cli_med, s.setting_name) for s in SETTINGS}
+
+    setup.set_path("normal_dir", "normals/")
+    cli_med_norm = build_parser().parse_args(["--floater-suppression", "med", "--normal-dir", "normals/"])
+    assert setup.values() == {s.setting_name: getattr(cli_med_norm, s.setting_name) for s in SETTINGS}
+
+    setup.set_index("floater_suppression", fs.choice_index("strong"))
+    cli_strong_norm = build_parser().parse_args(["--floater-suppression", "strong", "--normal-dir", "normals/"])
+    assert setup.values() == {s.setting_name: getattr(cli_strong_norm, s.setting_name) for s in SETTINGS}
+
+    setup.set_index("floater_suppression", fs.choice_index("none"))
+    assert setup.get("opacity_reg") == 0.0
+    assert setup.get("normal_loss_weight") == 0.1  # kept non-zero while normal_dir is attached
+
+    args = build_parser().parse_args([])
+    setup.apply_to(args)
+    validate_training_config(args, n_cams=16, n_train=14, n_test=2)
+
+
+def test_optional_paths_round_trip_and_auto_sync_weights():
+    from trainer.config.validation import validate_training_config
+
+    args = build_parser().parse_args(["--init-ply", "seed.ply", "--masks", "masks/", "--invert-masks"])
+    setup = TrainingSetup.from_args(args)
+    assert setup.get_path("init_ply") == "seed.ply"
+    assert setup.get_path("masks") == "masks/"
+    assert setup.get("invert_masks") is True
+
+    setup.set_path("masks", None)
+    assert setup.get("invert_masks") is False
+    setup.set_path("depth_dir", "depth/")
+    assert setup.get("depth_loss_weight") == 1.0
+    setup.set_path("normal_dir", "normals/")
+    assert setup.get("normal_loss_weight") == 0.1
+
+    out_args = build_parser().parse_args([])
+    changes = setup.apply_to(out_args)
+    assert any(c.startswith("init_ply:") for c in changes)
+    assert out_args.depth_dir == "depth/" and out_args.normal_dir == "normals/"
+    validate_training_config(out_args, n_cams=16, n_train=14, n_test=2)
+
+    setup.set_path("depth_dir", None)
+    setup.set_path("normal_dir", None)
+    setup.apply_to(out_args)
+    assert out_args.depth_loss_weight == 0.0 and out_args.normal_loss_weight == 0.0
+    validate_training_config(out_args, n_cams=16, n_train=14, n_test=2)
+
+
 class _KeyEvent:
     """Minimal stand-in for ``spy.KeyboardEvent`` (no window/device needed)."""
 

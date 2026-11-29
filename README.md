@@ -257,7 +257,8 @@ Masked-out pixels contribute no color/SSIM gradient and do not drive densificati
 
 ### Apple Silicon / MoltenVK, deterministic densification & memory guards
 
-- **MoltenVK 64-bit atomics & macOS live viewer:** Emulates full-range `I64Atomic` with split `2×32`-bit carry adds (avoiding 32-bit fixed-point saturation) and runs the live viewer on the main thread with training on a worker thread for macOS AppKit compatibility.
+- **Apple Silicon / MoltenVK & live viewer:** Emulates full-range `I64Atomic` with split `2×32`-bit carry adds (avoiding 32-bit fixed-point saturation) and runs the live viewer on the main thread with training on a worker thread for macOS AppKit compatibility.
+- **Interactive Hub GUI (`--hub`):** Exposes `--appearance-mode` and `--floater-suppression` directly beside `Preset` and `Iterations`, with full controls for regularization, geometric floater pruning, fisheye auto-masking, geometry priors, eval appearance fitting, and file/folder pickers for optional `--init-ply`, `--masks`, `--normal-dir`, and `--depth-dir` inputs under *Advanced training settings*.
 - **Deterministic densification:** Prefix-sum child slot allocation replaces atomic reservations, and `--cap-order {hash,index}` (`hash` default) picks a spatially uniform parent subset when hitting `--max-splats`.
 - **Large-scene memory & dispatch guards:** `--image-residency compressed` keeps encoded image files in host RAM (`--target-prefetch`, default `4`), training targets stay `uint8`, storage buffers stay within 4 GiB, raster checkpoints split into 4 GiB chunks (and the viewer writes none), and `--max-sort-pairs` is bounded by device dispatch width.
 

@@ -144,8 +144,6 @@ def validate_training_config(args: argparse.Namespace, *, n_cams: int, n_train: 
     if any(s > 1.0 for s in crop_scales):
         if masks:
             raise ConfigError("--crop-scales > 1 is not supported with --masks.")
-        if getattr(args, "depth_dir", None) or getattr(args, "normal_dir", None):
-            raise ConfigError("--crop-scales > 1 is not supported with --depth-dir or --normal-dir.")
 
     # Modulo divisors only on the structure-aware path.
     if mode == DensificationMode.STRUCTURE_AWARE:

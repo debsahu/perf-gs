@@ -196,15 +196,17 @@ class HiResCropProvider:
             for idx, fut in submit:
                 self._pool.submit(self._run_decode, idx, fut)
 
-    def sample_crop(
+    def sample_crop_with_uv(
         self,
         camera_index: int,
         scale: float,
         rng: np.random.Generator,
         center_bias: float = 0.5,
-    ) -> tuple[Camera, np.ndarray] | None:
-        """Sample a crop at zoom factor ``scale`` for ``camera_index``.
+    ) -> tuple[Camera, np.ndarray, tuple[float, float, float, float]] | None:
+        """Sample a crop at zoom factor ``scale`` and return ``(camera, rgba, crop_uv)``.
 
+        ``crop_uv = (x0 / w0, y0 / h0, cw / w0, ch / h0)`` gives the normalized native-frame
+        rectangle of the crop so auxiliary prior maps stay pixel-aligned.
         Returns ``None`` if the image does not have enough native resolution past ``out_width x out_height``.
         """
         import cv2
@@ -244,7 +246,24 @@ class HiResCropProvider:
         else:
             rgba = np.ascontiguousarray(cv2.cvtColor(patch, cv2.COLOR_RGB2RGBA))
         cam = crop_camera(native_cam, x0, y0, cw, ch, wr, hr)
-        return cam, rgba
+        crop_uv = (x0 / float(w0), y0 / float(h0), cw / float(w0), ch / float(h0))
+        return cam, rgba, crop_uv
+
+    def sample_crop(
+        self,
+        camera_index: int,
+        scale: float,
+        rng: np.random.Generator,
+        center_bias: float = 0.5,
+    ) -> tuple[Camera, np.ndarray] | None:
+        """Sample a crop at zoom factor ``scale`` for ``camera_index``.
+
+        Returns ``None`` if the image does not have enough native resolution past ``out_width x out_height``.
+        """
+        sampled = self.sample_crop_with_uv(camera_index, scale, rng, center_bias)
+        if sampled is None:
+            return None
+        return sampled[0], sampled[1]
 
     def close(self) -> None:
         with self._lock:

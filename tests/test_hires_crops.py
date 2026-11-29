@@ -265,3 +265,56 @@ def test_select_crop_scale_open_ended_stays_active() -> None:
                for _ in range(200)]
     assert 2.0 in draws_2 and 1.0 in draws_2
     assert 0.25 < draws_2.count(2.0) / 200.0 < 0.55
+
+
+def test_sample_crop_with_uv_matches_crop_camera(tmp_path) -> None:
+    """sample_crop_with_uv returns the normalized crop rectangle matching crop_camera's shifted center."""
+    img_dir = tmp_path / "images"
+    img_dir.mkdir()
+    w0, h0 = 80, 60
+    cv2.imwrite(str(img_dir / "view.png"), np.full((h0, w0, 3), 120, dtype=np.uint8))
+    cam_native = simple_camera(w0, h0, eye=(0.0, 0.0, 0.0), target=(0.0, 0.0, 3.0))
+    entry = ColmapImageEntry(
+        image_id=1,
+        image_name="view.png",
+        camera=simple_camera(40, 30, eye=(0.0, 0.0, 0.0), target=(0.0, 0.0, 3.0)),
+        native_size=(w0, h0),
+        native_camera=cam_native,
+    )
+    ds = ColmapDataset(
+        images=[entry],
+        image_dir=img_dir,
+        initial_points={"means": np.zeros((1, 3), np.float32)},
+        native_image_dir=img_dir,
+    )
+    provider = HiResCropProvider(ds, out_width=40, out_height=30)
+    try:
+        sampled = provider.sample_crop_with_uv(0, scale=2.0, rng=np.random.default_rng(3), center_bias=0.0)
+        assert sampled is not None
+        crop_cam, rgba, (u0, v0, du, dv) = sampled
+        assert rgba.shape == (30, 40, 4)
+        assert abs(du - 0.5) < 1e-6 and abs(dv - 0.5) < 1e-6
+        assert 0.0 <= u0 <= 0.5 + 1e-6 and 0.0 <= v0 <= 0.5 + 1e-6
+        cx_crop = 0.5 * (float(crop_cam.proj_matrix[0, 2]) + 1.0)
+        cy_crop = 0.5 * (float(crop_cam.proj_matrix[1, 2]) + 1.0)
+        np.testing.assert_allclose(cx_crop, (0.5 - u0) / du, atol=1e-5)
+        np.testing.assert_allclose(cy_crop, (0.5 - v0) / dv, atol=1e-5)
+    finally:
+        provider.close()
+
+
+def test_crop_scales_validation_allows_priors_and_refuses_masks() -> None:
+    """--crop-scales > 1 is allowed with --depth-dir / --normal-dir, and still refused with --masks."""
+    from trainer.config.validation import ConfigError, validate_training_config
+    from trainer.frontend.cli import parse_args
+
+    for extra in (
+        ["--normal-dir", "n", "--normal-loss-weight", "0.2"],
+        ["--depth-dir", "d", "--depth-loss-weight", "1.0"],
+    ):
+        args = parse_args(["--scene", "s", "--preset", "quality", "--crop-scales", "1,2", *extra])
+        validate_training_config(args, n_cams=2, n_train=1, n_test=1)
+
+    args_masked = parse_args(["--scene", "s", "--preset", "quality", "--crop-scales", "1,2", "--masks", "m"])
+    with pytest.raises(ConfigError, match="--masks"):
+        validate_training_config(args_masked, n_cams=2, n_train=1, n_test=1)

@@ -151,6 +151,7 @@ class GeometryTerms:
         self._grad_zeroed = False        # dL_dAux holds zeros since the terms went inactive
         self._has_depth = self._has_normal = False
         self._pending_depth = self._pending_normal = None
+        self._prior_crop: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
         if self.image_terms:
             if forward.plane_depth != (config.depth_source == "plane"):
                 raise RuntimeError("the forward's depth source does not match the loss's")
@@ -181,6 +182,22 @@ class GeometryTerms:
 
     # ------------------------------------------------------------------ priors
 
+    MIN_CROP_PRIOR_DENSITY = 0.5
+
+    @classmethod
+    def _crop_prior_dense_enough(
+        cls,
+        prior_hw: tuple[int, int],
+        frame_wh: tuple[int, int],
+        crop_uv: tuple[float, float, float, float],
+    ) -> bool:
+        _, _, du, dv = crop_uv
+        if du >= 0.999 and dv >= 0.999:
+            return True
+        ph, pw = prior_hw
+        fw, fh = frame_wh
+        return (pw * du >= cls.MIN_CROP_PRIOR_DENSITY * fw) and (ph * dv >= cls.MIN_CROP_PRIOR_DENSITY * fh)
+
     def set_prior_grids(self, depth_hw: tuple[int, int], normal_hw: tuple[int, int]) -> None:
         """Owned prior textures at each kind's common grid (height, width)."""
         self.depth_hw, self.normal_hw = tuple(depth_hw), tuple(normal_hw)
@@ -188,17 +205,30 @@ class GeometryTerms:
         self.normal_prior = _texture(self.device, spy.Format.rgba8_uint, normal_hw[1], normal_hw[0],
                                      "geom_normal_prior")
 
-    def select(self, depth_mm: np.ndarray | None, normal_codes: np.ndarray | None) -> None:
+    def select(
+        self,
+        depth_mm: np.ndarray | None,
+        normal_codes: np.ndarray | None,
+        crop_uv: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
+    ) -> None:
         """This step's priors: uint16 millimetres (H, W) and gray128-coded uint8 normals (H, W, 4),
-        either None for a view without one. Uploaded inside the next recorded loss."""
+        either None for a view without one, plus normalized crop rect (u0, v0, du, dv).
+        Uploaded inside the next recorded loss."""
         if depth_mm is not None:
             assert depth_mm.dtype == np.uint16 and depth_mm.shape == self.depth_hw, (depth_mm.shape, self.depth_hw)
         if normal_codes is not None:
             assert normal_codes.dtype == np.uint8 and normal_codes.shape == (*self.normal_hw, 4), (
                 normal_codes.shape, self.normal_hw)
-        self._has_depth = depth_mm is not None
-        self._has_normal = normal_codes is not None
-        self._pending_depth, self._pending_normal = depth_mm, normal_codes
+        crop = (float(crop_uv[0]), float(crop_uv[1]), float(crop_uv[2]), float(crop_uv[3]))
+        use_depth = depth_mm is not None and self._crop_prior_dense_enough(
+            self.depth_hw, (self.width, self.height), crop)
+        use_normal = normal_codes is not None and self._crop_prior_dense_enough(
+            self.normal_hw, (self.width, self.height), crop)
+        self._has_depth = use_depth
+        self._has_normal = use_normal
+        self._pending_depth = depth_mm if use_depth else None
+        self._pending_normal = normal_codes if use_normal else None
+        self._prior_crop = crop
 
     def _flush(self) -> None:
         if self._pending_depth is not None:
@@ -220,6 +250,7 @@ class GeometryTerms:
             plane_depth=int(c.depth_source == "plane"), min_alpha=float(c.min_alpha),
             units_per_meter=float(c.units_per_meter),
             has_depth=int(self._has_depth), has_normal=int(self._has_normal),
+            prior_crop=spy.float4(*self._prior_crop),
             **(loss_mask if self.loss_mask else {}))
 
     def weights(self) -> tuple[float, float, float]:
@@ -257,6 +288,7 @@ class GeometryTerms:
                                   geom_resolved=self.resolved, depth_prior=self.depth_prior,
                                   geom_stats=self.stats, frame_dim=frame["frame_dim"],
                                   units_per_meter=frame["units_per_meter"], has_depth=1,
+                                  prior_crop=frame["prior_crop"],
                                   **(loss_mask if self.loss_mask else {}))
             commands.dispatch(self._k.grad, "geom_grad", thread_count=threads,
                               dL_dAux=self.dL_dAux, dL_dA=self.dL_dA,

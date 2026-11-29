@@ -70,6 +70,7 @@ struct GeomFrame
     float units_per_meter;
     uint has_depth;
     uint has_normal;
+    float4 prior_crop;
 };
 
 // Rendered depth (0 = invalid) and normal ((0,0,0) = invalid) of pixel q, from the composite.
@@ -115,11 +116,15 @@ float maskAt(uint2 q
 #endif
 }
 
-// Prior grid texel of a training pixel: nearest at the pixel center, in integers.
-uint2 priorTexel(uint2 p, uint2 frame_dim, uint2 prior_dim)
+// Prior grid texel of a training pixel (sub-sampled inside crop_uv = (u0, v0, du, dv)): nearest at pixel center.
+uint2 priorTexel(uint2 p, uint2 frame_dim, uint2 prior_dim, float4 crop)
 {
-    return uint2(((2u * p.x + 1u) * prior_dim.x) / (2u * frame_dim.x),
-                 ((2u * p.y + 1u) * prior_dim.y) / (2u * frame_dim.y));
+    if (crop.x == 0.0 && crop.y == 0.0 && crop.z == 1.0 && crop.w == 1.0)
+        return uint2(((2u * p.x + 1u) * prior_dim.x) / (2u * frame_dim.x),
+                     ((2u * p.y + 1u) * prior_dim.y) / (2u * frame_dim.y));
+    float2 uv = crop.xy + ((float2(p) + 0.5) / float2(frame_dim)) * crop.zw;
+    int2 ij = int2(floor(uv * float2(prior_dim)));
+    return uint2(clamp(ij, int2(0), int2(prior_dim) - 1));
 }
 
 // Prior depth in metres at pixel p, 0 when invalid (code 0 or saturated).
@@ -128,7 +133,7 @@ float priorDepth(uint2 p, Texture2D<uint> depth_prior, GeomFrame f)
     if (f.has_depth == 0u) return 0.0;
     uint w, h;
     depth_prior.GetDimensions(w, h);
-    uint code = depth_prior.Load(int3(int2(priorTexel(p, f.frame_dim, uint2(w, h))), 0));
+    uint code = depth_prior.Load(int3(int2(priorTexel(p, f.frame_dim, uint2(w, h), f.prior_crop)), 0));
     if (code == 0u || code >= DEPTH_CODE_SATURATED) return 0.0;
     return float(code) * 1e-3;
 }
@@ -139,7 +144,7 @@ float3 priorNormal(uint2 p, Texture2D<uint4> normal_prior, GeomFrame f)
     if (f.has_normal == 0u) return float3(0.0);
     uint w, h;
     normal_prior.GetDimensions(w, h);
-    uint4 code = normal_prior.Load(int3(int2(priorTexel(p, f.frame_dim, uint2(w, h))), 0));
+    uint4 code = normal_prior.Load(int3(int2(priorTexel(p, f.frame_dim, uint2(w, h), f.prior_crop)), 0));
     float3 g = geomDecodeNormal(code.xyz);
     // A target must be (near) unit length: 0.7 <= |g| <= 1.3. Anything else is a sentinel or a misread
     // encoding (a black pixel of a spirula map read as gray128 decodes to (-1, -1, -1), length 1.73).
@@ -338,12 +343,13 @@ void geomResolve(
     uniform float units_per_meter,
     uniform uint has_depth,
     uniform uint has_normal,
+    uniform float4 prior_crop,
     uniform uint dn_on)
 {
     uint tid = gtid.y * 16u + gtid.x;
     uint2 p = dtid.xy;
     bool inside = p.x < frame_dim.x && p.y < frame_dim.y;
-    GeomFrame f = { frame_dim, plane_depth, min_alpha, units_per_meter, has_depth, has_normal };
+    GeomFrame f = { frame_dim, plane_depth, min_alpha, units_per_meter, has_depth, has_normal, prior_crop };
     CameraData cam = camera[0];
 
     int64_t values[GEOM_REDUCE_SLOTS];
@@ -413,11 +419,12 @@ void geomSsiMoments(
     RWStructuredBuffer<uint2> geom_stats,
     uniform uint2 frame_dim,
     uniform float units_per_meter,
-    uniform uint has_depth)
+    uniform uint has_depth,
+    uniform float4 prior_crop)
 {
     uint tid = gtid.y * 16u + gtid.x;
     uint2 p = dtid.xy;
-    GeomFrame f = { frame_dim, 0u, 0.0, units_per_meter, has_depth, 0u };
+    GeomFrame f = { frame_dim, 0u, 0.0, units_per_meter, has_depth, 0u, prior_crop };
     float vd = float(geomLoad(geom_stats[GS_VD]));
     float mx = statMean(geom_stats, GS_SX, vd, SSI_MEAN_SCALE);
     float my = statMean(geom_stats, GS_SY, vd, SSI_MEAN_SCALE);
@@ -501,6 +508,7 @@ void geomGrad(
     uniform float units_per_meter,
     uniform uint has_depth,
     uniform uint has_normal,
+    uniform float4 prior_crop,
     uniform uint depth_space,
     uniform uint normal_cos,
     // Brush-equivalent weights (0 = term off).
@@ -511,7 +519,7 @@ void geomGrad(
     uint tid = gtid.y * 16u + gtid.x;
     uint2 p = dtid.xy;
     bool inside = p.x < frame_dim.x && p.y < frame_dim.y;
-    GeomFrame f = { frame_dim, plane_depth, min_alpha, units_per_meter, has_depth, has_normal };
+    GeomFrame f = { frame_dim, plane_depth, min_alpha, units_per_meter, has_depth, has_normal, prior_crop };
     CameraData cam = camera[0];
     float scale = 3.0 * float(frame_dim.x) * float(frame_dim.y);
 

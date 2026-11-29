@@ -118,7 +118,7 @@ def _priors(rng, z, n, pw=11, ph=11):
     return depth, rgba
 
 
-def _run_loss(p: TestPipeline, cam, F, A, depth, normal, mask=None):
+def _run_loss(p: TestPipeline, cam, F, A, depth, normal, mask=None, crop_uv=(0.0, 0.0, 1.0, 1.0)):
     p.rasterizer.upload_camera(cam)
     out = np.zeros((p.height, p.width, 4), np.float32)
     out[..., 3] = A
@@ -126,7 +126,7 @@ def _run_loss(p: TestPipeline, cam, F, A, depth, normal, mask=None):
     p.geometry_forward.aux_image.copy_from_numpy(np.ascontiguousarray(F))
     p.geometry.set_prior_grids(depth.shape if depth is not None else (1, 1),
                                normal.shape[:2] if normal is not None else (1, 1))
-    p.geometry.select(depth, normal)
+    p.geometry.select(depth, normal, crop_uv=crop_uv)
     rgba = np.ones((p.height, p.width, 4), np.float32)
     if mask is not None:
         rgba[..., 3] = mask
@@ -1193,3 +1193,62 @@ def test_geometry_buffers_pass_the_storage_range_guard(monkeypatch):
     GeometryForward(device, p.kernels, width=W, height=H, capacity=4)    # 64 B of geom_data: fits
     with pytest.raises(ValueError, match="geom_data"):
         GeometryForward(device, p.kernels, width=W, height=H, capacity=16)
+
+
+@pytest.mark.parametrize("space", ["disparity", "ssi"])
+def test_prior_crop_matches_cropped_quadrant_loss_and_stats(space):
+    """Sub-sampling a full-frame prior with crop_uv=(u0, v0, du, dv) matches passing the cropped sub-grid."""
+    rng = np.random.default_rng(23)
+    w = h = 16
+    cam, _, F, A, z, n = _synthetic_frame(rng, plane=False, w=w, h=h)
+    yy, xx = np.meshgrid(np.linspace(0.0, 1.0, 32), np.linspace(0.0, 1.0, 32), indexing="ij")
+    depth_full = np.rint(1000.0 * (1.2 + 2.0 * xx + 0.8 * yy + 0.05 * rng.normal(size=(32, 32)))).astype(np.uint16)
+    g = rng.normal(size=(32, 32, 3))
+    g[..., 2] = -np.abs(g[..., 2]) - 0.5
+    g /= np.linalg.norm(g, axis=-1, keepdims=True)
+    codes = np.rint((g + 1.0) * 0.5 * 255.0).astype(np.uint8)
+    normal_full = np.concatenate([codes, np.full((32, 32, 1), 255, np.uint8)], axis=-1)
+
+    depth_quad = np.ascontiguousarray(depth_full[16:32, 8:24])
+    normal_quad = np.ascontiguousarray(normal_full[16:32, 8:24])
+
+    p = _pipeline(
+        _device(GEOM_PRIORS=True),
+        GeometryConfig(depth_weight=1.0, normal_weight=0.2, depth_normal_weight=0.05, depth_space=space),
+        w=w, h=h,
+    )
+    d_full_grad, stats_full = _run_loss(p, cam, F, A, depth_full, normal_full, crop_uv=(0.25, 0.5, 0.5, 0.5))
+    dA_full = p.geometry.dL_dA.to_numpy().copy()
+    d_quad_grad, stats_quad = _run_loss(p, cam, F, A, depth_quad, normal_quad, crop_uv=(0.0, 0.0, 1.0, 1.0))
+    dA_quad = p.geometry.dL_dA.to_numpy().copy()
+
+    per_step = lambda s: {k: v for k, v in s.items() if k not in ("depth_frames", "skipped_frames")}
+    assert stats_full["depth_on"] == 1 and stats_quad["depth_on"] == 1
+    assert stats_quad["depth_frames"] - stats_full["depth_frames"] == 1
+    assert per_step(stats_full) == per_step(stats_quad)
+    np.testing.assert_allclose(d_full_grad, d_quad_grad, atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(dA_full, dA_quad, atol=1e-6, rtol=1e-6)
+
+
+def test_coarse_prior_is_skipped_on_zoomed_crop_but_kept_full_frame():
+    """Priors coarser than 0.5x the cropped render grid are skipped on >1x crops while keeping full-frame priors and depth-normal."""
+    rng = np.random.default_rng(29)
+    w = h = 16
+    cam, _, F, A, z, n = _synthetic_frame(rng, plane=False, w=w, h=h)
+    depth = np.rint(1000.0 * z[:8, :8]).astype(np.uint16)
+    g = n[:8, :8]
+    codes = np.rint((g + 1.0) * 0.5 * 255.0).astype(np.uint8)
+    normal = np.concatenate([codes, np.full((8, 8, 1), 255, np.uint8)], axis=-1)
+
+    p = _pipeline(
+        _device(GEOM_PRIORS=True),
+        GeometryConfig(depth_weight=1.0, normal_weight=0.2, depth_normal_weight=0.05),
+        w=w, h=h,
+    )
+    _, stats_zoom = _run_loss(p, cam, F, A, depth, normal, crop_uv=(0.25, 0.25, 0.5, 0.5))
+    assert not p.geometry._has_depth and not p.geometry._has_normal
+    assert stats_zoom["V_d"] == 0 and stats_zoom["V_n"] == 0 and stats_zoom["V_dn"] > 0
+
+    _, stats_full = _run_loss(p, cam, F, A, depth, normal, crop_uv=(0.0, 0.0, 1.0, 1.0))
+    assert p.geometry._has_depth and p.geometry._has_normal
+    assert stats_full["V_d"] > 0 and stats_full["V_n"] > 0 and stats_full["V_dn"] > 0

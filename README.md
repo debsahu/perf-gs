@@ -220,7 +220,7 @@ Per-splat-mean FP32 weight decay inside `adamStep` plus multi-scale native-resol
 | `--crop-center-bias` | `0.5` | center-biased vs uniform virtual crop placement probability in `[0, 1]` |
 | `--mip-max-focal` | `0.0` | focal length cap for Mip-Splatting 3D filter (`0` = auto) |
 
-Note: `--crop-scales > 1` is mutually exclusive with `--masks`, `--depth-dir`, and `--normal-dir`.
+Note: `--crop-scales > 1` is mutually exclusive with `--masks` (when combined with `--depth-dir` or `--normal-dir`, priors are sub-sampled to each crop rectangle and automatically skipped on zoomed crops where the cropped prior sub-grid is coarser than `0.5×` the render size, while `depth-normal` and `flatten` stay active).
 
 ### Per-image loss masks
 
@@ -302,7 +302,7 @@ exceed 1.1. A map that points away from the camera, or is read with the wrong en
 valid pixel stops it too; one under half valid only warns (partial maps are legitimate). A float TIFF with an
 orientation tag other than 1 is refused: the decoder would turn its pixels but not its normal vectors.
 
-**Not supported with these terms:** the per-pixel reference backward, STBN, and `--crop-scales > 1`. Each is refused.
+**Not supported with these terms:** the per-pixel reference backward and STBN. Both are refused. When combined with `--crop-scales > 1`, priors are sub-sampled to each virtual crop rectangle and skipped on zoomed crops where the cropped prior sub-grid is coarser than `0.5×` the render size (while `depth-normal` and `flatten` stay active).
 
 Tests: `tests/test_geometry_priors.py` (GPU: loss gradients against central differences of a float64 reference,
 the backward against weights read back from the forward, the feature chain against host differences, flatten,

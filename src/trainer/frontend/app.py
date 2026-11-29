@@ -811,7 +811,8 @@ class TrainingApplication:
                 or not (self.args.final_test_psnr or want_report)):
             return
 
-        self._publish_finalize("Scoring held-out views", 0.05)
+        views_word = "held-out" if self.args.eval_holdout else "training"
+        self._publish_finalize(f"Scoring {views_word} views", 0.05)
         sceneContext = self._sceneContext
         # One render pass serves both files: the mean of the per-view metrics is the paper metric.
         per_view: list[dict] = []
@@ -826,7 +827,7 @@ class TrainingApplication:
                 render_dir=renders_dir,
                 with_lpips=bool(getattr(self.args, "eval_lpips", False)),
                 progress=lambda done, total: self._publish_finalize(
-                    f"held-out view {done}/{total}", 0.05 + 0.5 * done / max(total, 1)),
+                    f"{views_word} view {done}/{total}", 0.05 + 0.5 * done / max(total, 1)),
                 checkpoint=self._training_runtime.viewer.checkpoint,
                 keep_masks=_keep_masks(self._targets),
             )
@@ -897,7 +898,8 @@ class TrainingApplication:
                 report["stage_timing"] = result.stage_timing.summary()
             path = run_report_module.write_run_report(report, self.paths.root)
             fps = render.get("fps")
-            print(f"[run-report] {len(per_view)} held-out views  "
+            views_label = "held-out views" if self.args.eval_holdout else "training views (eval=0)"
+            print(f"[run-report] {len(per_view)} {views_label}  "
                   f"psnr={psnr:.3f} dB  ssim={quality.get('ssim_srgb') or 0.0:.4f}  "
                   f"active={active_s:.1f}s (wall {result.wall_time_seconds:.1f}s, "
                   f"observation {result.observation_seconds:.1f}s)  "
@@ -1233,10 +1235,10 @@ class TrainingLoop:
                     self.crop_rng,
                 )
                 if scale > 1.0:
-                    sampled = crop_provider.sample_crop(
+                    sampled = crop_provider.sample_crop_with_uv(
                         context.camera_index, scale, self.crop_rng, self.crop_center_bias)
                     if sampled is not None:
-                        self._step_camera, crop_rgba = sampled
+                        self._step_camera, crop_rgba, crop_uv = sampled
                         self.runtime.pipeline.targets.select(crop_rgba)
                         used_crop = True
         if not used_crop:
@@ -1258,7 +1260,10 @@ class TrainingLoop:
                 if window:
                     self.priors.prefetch(window)
                 if active:
-                    geometry.select(*self.priors.entry(context.camera_index))
+                    if used_crop:
+                        geometry.select(*self.priors.entry(context.camera_index), crop_uv=crop_uv)
+                    else:
+                        geometry.select(*self.priors.entry(context.camera_index))
             geometry.active = active
 
         if context.step_number == 1:

@@ -78,6 +78,7 @@ EXPECTED_DEFAULTS = {
     "prune_haze_opacity": 0.35,
     "prune_max_ang": 0.0,
     "floater_prune_min_opacity": 0.0,
+    "floater_suppression": "none",
     "w_alpha": 0.0,
     "lambda_ssim": 0.3,
     "max_splats": 2_600_000,
@@ -184,6 +185,16 @@ EXPECTED_DEFAULTS = {
     "geom_min_alpha": 0.5,
     "geom_from": 0,
     "geom_units_per_meter": 1.0,
+    # Photometric appearance compensation (--appearance-mode): off by default.
+    "appearance_mode": "none",
+    "appearance_start_iter": 500,
+    "appearance_lr": None,
+    "bilateral_grid_shape": "16,16,8",
+    "bilateral_tv_weight": 0.05,
+    "bilateral_id_weight": 0.01,
+    "ppisp_reg_weight": 0.01,
+    "eval_fit_appearance": False,
+    "eval_fit_iters": 100,
 }
 
 

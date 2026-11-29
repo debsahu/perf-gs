@@ -188,14 +188,38 @@ Select **Quality+** in the hub or add `--preset quality+` to the training comman
 
 ## Fork additions
 
-This fork extends upstream `perf-gs` with full blend-weight geometry backpropagation, native 3DGUT fisheye cameras with automatic circle/oval masking, custom PLY seeding (`--init-ply`), geometric floater suppression, FP32 regularization, high-resolution virtual crops, per-image loss masks, deterministic densification, large-scene memory guards, and Apple Silicon / MoltenVK support.
+This fork extends upstream `perf-gs` with full blend-weight geometry backpropagation, native 3DGUT fisheye cameras with automatic circle/oval masking, custom PLY seeding (`--init-ply`), photometric appearance compensation (`--appearance-mode`), `--floater-suppression` presets and geometric floater pruning, FP32 regularization, high-resolution virtual crops, per-image loss masks, deterministic densification, large-scene memory guards, and Apple Silicon / MoltenVK support.
 
-### In-loop geometric floater pruning
+### Photometric appearance compensation
 
-Opt-in post-densify and final floater removal (all off by default):
+Per-view and per-lens photometric compensation during training (`--appearance-mode`), keeping exported `output.ply` files and standard raw evaluations neutral:
 
 | flag | default | what it does |
 |---|---|---|
+| `--appearance-mode` | `none` | photometric appearance model: `none`, `ppisp`, or `bilateral_grid` |
+| `--appearance-start-iter` | `500` | first training step to enable photometric appearance |
+| `--appearance-lr` | auto | learning rate for appearance parameters (defaults to model-specific schedule) |
+| `--bilateral-grid-shape` | `16,16,8` | 3D bilateral grid dimensions `W,H,L` (each `> 1`) |
+| `--bilateral-tv-weight` | `0.05` | 3D total-variation smoothness regularization weight (`bilateral_grid`) |
+| `--bilateral-id-weight` | `0.01` | identity regularization weight (`bilateral_grid`) |
+| `--ppisp-reg-weight` | `0.01` | parameter regularization weight (`ppisp`) |
+| `--eval-fit-appearance` | `false` | during `--run-report`, fit per-frame appearance on held-out views (splats & lens frozen) and report `*_appearance_fitted` alongside raw metrics |
+| `--eval-fit-iters` | `100` | optimization steps per held-out view when `--eval-fit-appearance` is enabled |
+
+- **`ppisp`** models per-frame exposure + `3×3` white balance and per-COLMAP-`camera_id` radial vignetting + C1 monotonic CRF in linear light with zero-mean anchoring, using a zero-atomic 2-pass FP32 workgroup reduction (`shaders/appearance/ppisp.slang`). Parameter and active-gradient buffers stay under `2 MiB` even across thousands of views.
+- **`bilateral_grid`** fits per-frame `W×H×L` `3×4` RGB affine grids indexed by `(u, v, luma)` with exact luminance-guidance backward derivatives, 3D TV + identity regularization, and `groupshared` tile reduction + lock-free 32-bit FP32 CAS (`InterlockedCompareExchange`) into an `O(1)` active-frame gradient buffer (`shaders/appearance/bilateral_grid.slang`).
+
+```bash
+python -m trainer.frontend.app --scene SCENE --appearance-mode ppisp --appearance-start-iter 500
+```
+
+### In-loop geometric floater pruning & presets
+
+Opt-in `--floater-suppression {none,med,strong}` presets plus fine-grained post-densify and final floater removal (all `none`/`0` by default):
+
+| flag | default | what it does |
+|---|---|---|
+| `--floater-suppression` | `none` | preset bundle: `none` (all off), `med` (balanced haze/near-camera removal preserving fine structure), or `strong` (aggressive cleanup). Automatically adds matched `--normal-loss-weight` and `--depth-normal-weight` when `--normal-dir` is supplied; explicit flags always override. |
 | `--prune-cam-clearance` | `0.0` | prune splats closer than `fraction * scene_extent` to any training camera |
 | `--prune-min-views` | `0` | prune splats visible in fewer than `N` training views |
 | `--prune-haze-ang` | `0.0` | prune translucent haze splats with `s_max / min_cam_dist` above threshold |

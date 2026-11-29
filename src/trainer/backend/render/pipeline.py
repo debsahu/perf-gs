@@ -35,6 +35,7 @@ from trainer.backend.render.geometry import (
 )
 from trainer.backend.render.losses import ImageLoss
 from trainer.backend.render.mip_filter import MipFilter
+from trainer.backend.render.photometric import PhotometricAppearance, photometric_estimate_bytes
 from trainer.backend.render.rasterizer import Rasterizer
 from trainer.backend.render.stbn_mask import StbnMask
 from trainer.backend.render.targets import TargetImages
@@ -45,6 +46,8 @@ from trainer.config.config import (
     GeometryConfig,
     IterationContextualVariables,
     LossConfig,
+    PhotometricAppearanceConfig,
+    PhotometricVariables,
     RasterConfig,
     RegularizationConfig,
     StbnConfig,
@@ -78,9 +81,11 @@ def _num_tiles(width: int, height: int) -> int:
 def estimate_pipeline_bytes(module: spy.Module, *, max_splats: int, width: int,
                             height: int, sh_degree: int, structure_aware: bool = False,
                             viewer_only: bool = False, max_sort_pairs: int | None = None,
-                            geometry_config: GeometryConfig | None = None) -> int:
-    """Base GPU bytes a pipeline of this shape allocates (no GPU work). ``geometry_config`` adds the depth/normal
-    terms' own buffers, which live outside GaussianBuffers (a viewer binds a one-element stub: nothing)."""
+                            geometry_config: GeometryConfig | None = None,
+                            photometric_config: PhotometricAppearanceConfig | None = None,
+                            num_frames: int = 1, num_lenses: int = 1) -> int:
+    """Base GPU bytes a pipeline of this shape allocates (no GPU work). ``geometry_config`` and
+    ``photometric_config`` add their own buffers/textures (a viewer allocates neither)."""
     sizes = {"max_splats": max_splats, "width": width, "height": height,
              "max_sort_pairs": max_sort_pairs or default_sort_pairs(max_splats, viewer_only,
                                                                     _num_tiles(width, height)),
@@ -89,7 +94,9 @@ def estimate_pipeline_bytes(module: spy.Module, *, max_splats: int, width: int,
         sizes["structure_aware"] = structure_aware
     geometry = 0 if viewer_only else geometry_estimate_bytes(geometry_config, capacity=max_splats,
                                                               width=width, height=height)
-    return buffers.estimate_allocation_bytes(module, viewer_only=viewer_only, **sizes) + geometry
+    photometric = 0 if viewer_only else photometric_estimate_bytes(
+        photometric_config, width=width, height=height, num_frames=num_frames, num_lenses=num_lenses)
+    return buffers.estimate_allocation_bytes(module, viewer_only=viewer_only, **sizes) + geometry + photometric
 
 
 class TrainingPipeline:
@@ -113,6 +120,9 @@ class TrainingPipeline:
         appearance_config: AppearanceConfig | None = None,
         stbn_config: StbnConfig | None = None,
         geometry_config: GeometryConfig | None = None,
+        photometric_config: PhotometricAppearanceConfig | None = None,
+        num_frames: int = 1,
+        num_lenses: int = 1,
         viewer_only: bool = False,
         initial_state: dict | None = None,
         use_persplat_backward: bool = True,
@@ -170,6 +180,9 @@ class TrainingPipeline:
         if appearance_config is None and rest is not None and "active_sh_degree" in initial_state:
             appearance_config = AppearanceConfig(sh_degree=sh_degree_from_rest_floats(rest.shape[1]))
         self.appearance_config = appearance_config or AppearanceConfig()
+        self.photometric_config = photometric_config or PhotometricAppearanceConfig()
+        self.num_frames = max(1, int(num_frames))
+        self.num_lenses = max(1, int(num_lenses))
         self.stbn_config = stbn_config or StbnConfig()
         self.use_persplat_backward = use_persplat_backward
         self.use_flat_bucket_backward = use_flat_bucket_backward
@@ -229,6 +242,7 @@ class TrainingPipeline:
             num_tiles_y=b.num_tiles_y, capacity=capacity, geometry=self.geometry_forward)
         self.rasterizer.write_checkpoints = not self.viewer_only   # the viewer's checkpoints are a stub
         self.geometry = None
+        self.photometric = None
         self.targets = self.loss = self.backward = self._regularizer = None
         self.optimizer = self.densify_stats = self.mip_filter = self.opacity_reset = None
         self.simple_densifier = self.structure_densifier = self.morton = None
@@ -241,6 +255,12 @@ class TrainingPipeline:
                 self.device, commands, kernels, config=self.geometry_config,
                 forward=self.geometry_forward, width=self.width, height=self.height,
                 capacity=capacity, loss_mask=self.loss_mask)
+        if self.photometric_config.enabled:
+            self.photometric = PhotometricAppearance(
+                self.device, commands, kernels,
+                width=self.width, height=self.height,
+                num_frames=self.num_frames, num_lenses=self.num_lenses,
+                config=self.photometric_config, loss_mask=self.loss_mask)
         self.targets = TargetImages(self.device, commands, b.loss.target_image,
                                     self.width, self.height)
         self.loss = ImageLoss(commands, kernels, resources=b.loss, width=self.width,
@@ -356,9 +376,13 @@ class TrainingPipeline:
         self.primitives.write(records)
 
     def allocated_bytes(self) -> dict[str, int]:
-        """Device bytes by field: GaussianBuffers plus the geometry terms' own buffers and textures."""
+        """Device bytes by field: GaussianBuffers plus the geometry and photometric terms' own buffers and textures."""
         sizes = allocated_bytes(self.buffers)
-        for prefix, owner in (("geometry_forward", self.geometry_forward), ("geometry", self.geometry)):
+        for prefix, owner in (
+            ("geometry_forward", self.geometry_forward),
+            ("geometry", self.geometry),
+            ("photometric", self.photometric),
+        ):
             if owner is not None:
                 sizes.update({f"{prefix}.{name}": size for name, size in owner.resource_bytes().items()})
         return sizes
@@ -371,7 +395,7 @@ class TrainingPipeline:
                                                                    num_tiles=_num_tiles(self.width, self.height))
         # Release the old set first so both never coexist in VRAM.
         self.buffers = self.scan = self.sort = self.primitives = self.rasterizer = None
-        self.geometry_forward = self.geometry = None
+        self.geometry_forward = self.geometry = self.photometric = None
         self.buffers = buffers.allocate_viewer(
             device=self.device, shared_data_module=self.shared_data_module,
             **self._allocation_sizes())
@@ -382,6 +406,11 @@ class TrainingPipeline:
         clear_binding_cache()
         self.shared_data_module = _module_for_reflection(self.device, self.slang_session)
 
+    def _photometric_vars(self, contextual: IterationContextualVariables | None) -> PhotometricVariables:
+        if contextual is not None and contextual.photometric is not None:
+            return contextual.photometric
+        return PhotometricVariables()
+
     def record_forward(self, camera: Camera, contextual: IterationContextualVariables) -> None:
         self.rasterizer.record(camera, contextual)
 
@@ -391,10 +420,34 @@ class TrainingPipeline:
                 and stbn is not None and 0 < stbn.pixels_per_tile < TILE_AREA):
             raise RuntimeError("an STBN-subsampled step with the depth/normal terms on: their seeds carry no STBN "
                                "unbiasing scale, and their gradient needs every pixel's neighbours")
+        pv = self._photometric_vars(contextual)
+        photometric_active = self.photometric is not None and self.photometric.is_active(pv.step_number)
         self.targets.flush()
-        self.loss.record(rendered=self.buffers.raster.output_image,
+        if photometric_active:
+            with self.commands.marker_group("photometric_forward"):
+                rendered = self.photometric.record_forward(
+                    raw_image=self.buffers.raster.output_image,
+                    frame_idx=pv.frame_idx,
+                    lens_idx=pv.lens_idx,
+                    uv_rect=pv.uv_rect,
+                    principal_uv=pv.principal_uv,
+                )
+        else:
+            rendered = self.buffers.raster.output_image
+        self.loss.record(rendered=rendered,
                          target=self.targets.active,
                          stbn_kwargs=self._stbn_kwargs(contextual))
+        if photometric_active:
+            with self.commands.marker_group("photometric_backward"):
+                self.photometric.record_backward(
+                    raw_image=self.buffers.raster.output_image,
+                    image_gradient=self.buffers.loss.image_gradient,
+                    target_image=(self.targets.active if self.loss_mask else None),
+                    frame_idx=pv.frame_idx,
+                    lens_idx=pv.lens_idx,
+                    uv_rect=pv.uv_rect,
+                    principal_uv=pv.principal_uv,
+                )
         if self.geometry is not None:
             self.geometry.record_loss(output_image=self.buffers.raster.output_image,
                                       camera=self.rasterizer.camera_buffer,
@@ -428,6 +481,8 @@ class TrainingPipeline:
             contextual = self._current_render_state()
         self.set_extinction_hardness(contextual.hardness_value)
         self.set_active_sh_degree(contextual.sh_degree)
+        pv = self._photometric_vars(contextual)
+        photometric_active = self.photometric is not None and self.photometric.is_active(pv.step_number)
         group = self.commands.marker_group
         with self.commands.recording("train_step"):
             with group("forward"):
@@ -438,6 +493,14 @@ class TrainingPipeline:
                 self.record_backward(contextual)
             with group("adam"):
                 self.optimizer.step(lrs, contextual.sh_degree)
+            if photometric_active:
+                with group("photometric_step"):
+                    self.photometric.record_step(
+                        frame_idx=pv.frame_idx,
+                        lens_idx=pv.lens_idx,
+                        global_step=pv.step_number,
+                    )
+                    self.photometric.maybe_anchor(pv.step_number)
 
     def rasterize(self, camera: Camera,
                   contextual: IterationContextualVariables | None = None) -> None:

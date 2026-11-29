@@ -15,6 +15,7 @@ from PIL import Image
 
 from trainer.common.metrics import lossmask_view, psnr as psnr_image, ssim as ssim_image
 from trainer.frontend.run_control import Checkpoint, uninterrupted
+from trainer.frontend.scene import camera_principal_uv, compute_frame_lens_indices
 
 if TYPE_CHECKING:
     import argparse
@@ -168,6 +169,7 @@ def evaluate_test_views(
     progress: Callable[[int, int], None] = lambda _d, _t: None,
     checkpoint: Checkpoint = uninterrupted,
     keep_masks: Sequence[np.ndarray | None] | None = None,
+    eval_fit_appearance: bool | None = None,
 ) -> tuple[list[dict], dict]:
     """Per-view PSNR/SSIM over the held-out split, optionally dumping renders.
     Metrics use the float render, not the PNG, so the 8-bit round trip cannot move a score."""
@@ -180,6 +182,17 @@ def evaluate_test_views(
     if with_lpips:
         from trainer.common import perceptual
         lpips_ready = perceptual.load()
+
+    photometric = getattr(pipeline, "photometric", None)
+    do_fit = (
+        photometric is not None
+        and getattr(photometric, "enabled", False)
+        and (
+            bool(photometric.config.eval_fit_appearance)
+            if eval_fit_appearance is None else bool(eval_fit_appearance)
+        )
+    )
+    frame_lens_indices = compute_frame_lens_indices(scene.images)[1] if do_fit else ()
 
     per_view: list[dict] = []
     total = max(1, len(test_indices))
@@ -204,6 +217,22 @@ def evaluate_test_views(
         if keep_masks is not None:
             record["psnr_srgb_lossmask"], record["lossmask_coverage"] = lossmask_view(
                 rendered, target, keep_masks[cam_i])
+        if do_fit:
+            lens_idx = int(frame_lens_indices[cam_i]) if cam_i < len(frame_lens_indices) else 0
+            _, fitted = photometric.eval_fit_frame(
+                pipeline,
+                entry.camera,
+                targets_srgb[cam_i],
+                lens_idx=lens_idx,
+                principal_uv=camera_principal_uv(entry.camera),
+                keep_mask=(keep_masks[cam_i] if keep_masks is not None else None),
+                frame_idx=cam_i,
+            )
+            record["psnr_srgb_appearance_fitted"] = psnr_image(fitted, target)
+            record["ssim_srgb_appearance_fitted"] = ssim_image(fitted, target)
+            if keep_masks is not None:
+                record["psnr_srgb_lossmask_appearance_fitted"], _ = lossmask_view(
+                    fitted, target, keep_masks[cam_i])
         # Same float render as PSNR/SSIM, so all three metrics describe one image.
         record["lpips"] = (perceptual.lpips(rendered, target)
                                 if lpips_ready else None)
@@ -244,6 +273,12 @@ def evaluate_test_views(
         # Over the --masks kept pixels only; psnr_srgb counts every pixel.
         summary["psnr_srgb_lossmask"] = _mean("psnr_srgb_lossmask")
         summary["lossmask_coverage"] = _mean("lossmask_coverage")
+    if do_fit:
+        summary["psnr_srgb_appearance_fitted"] = _mean("psnr_srgb_appearance_fitted")
+        summary["ssim_srgb_appearance_fitted"] = _mean("ssim_srgb_appearance_fitted")
+        if keep_masks is not None:
+            summary["psnr_srgb_lossmask_appearance_fitted"] = _mean(
+                "psnr_srgb_lossmask_appearance_fitted")
     if with_lpips:
         from trainer.common import perceptual
         summary["lpips_backend"] = perceptual.availability()

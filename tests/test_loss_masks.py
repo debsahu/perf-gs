@@ -247,7 +247,7 @@ def test_masks_refuse_a_pipeline_without_loss_mask(monkeypatch, masks, compiled,
     fake = SimpleNamespace(
         args=SimpleNamespace(masks=masks, max_sort_pairs=None, lens_strength=None, natural_vignetting=False),
         slang_session=lambda: None, _plan_memory=lambda scene, session: 16, device=None, gpu_lock=None,
-        _config=None, _pipeline=pipeline)
+        _config=SimpleNamespace(raster=SimpleNamespace(mip_max_focal=0.0)), _pipeline=pipeline)
     scene = SimpleNamespace(colmapScene=SimpleNamespace(initial_points={}, images=[]), train_indices=[])
     if raises:
         with pytest.raises(RuntimeError, match="compiled without LOSS_MASK"):

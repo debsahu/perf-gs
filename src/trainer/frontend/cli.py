@@ -24,14 +24,79 @@ def _shared(parser: argparse.ArgumentParser, dest: str) -> None:
     SETTINGS_MAP[dest].add_to(parser)
 
 
+FLOATER_SUPPRESSION_PRESETS: dict[str, dict[str, object]] = {
+    "none": {},
+    "med": {
+        "opacity_reg": 0.008,
+        "scale_reg": 0.005,
+        "needle_reg": 0.2,
+        "needle_ratio": 8.0,
+        "sh_rest_reg": 0.005,
+        "mip_kernel_size": 0.05,
+        "sad_tau_split": 0.50,
+        "z_near_cull": 0.15,
+        "prune_scale3d": 0.15,
+        "prune_blend_weight": 0.25,
+        "prune_cam_clearance": 0.09,
+        "prune_min_views": 3,
+        "prune_haze_ang": 0.035,
+        "prune_haze_opacity": 0.35,
+        "prune_max_ang": 0.08,
+        "floater_prune_min_opacity": 0.02,
+        "final_prune_opacity": 0.02,
+        "flatten_loss_weight": 0.2,
+    },
+    "strong": {
+        "opacity_reg": 0.10,
+        "scale_reg": 0.015,
+        "needle_reg": 1.0,
+        "needle_ratio": 4.0,
+        "sh_rest_reg": 0.01,
+        "z_near_cull": 0.15,
+        "prune_scale3d": 0.15,
+        "prune_blend_weight": 0.3,
+        "prune_cam_clearance": 0.09,
+        "prune_min_views": 3,
+        "prune_haze_ang": 0.035,
+        "prune_haze_opacity": 0.35,
+        "prune_max_ang": 0.08,
+        "floater_prune_min_opacity": 0.02,
+        "final_prune_opacity": 0.02,
+        "flatten_loss_weight": 1.0,
+    },
+}
+
+FLOATER_SUPPRESSION_NORMAL_PRIORS: dict[str, dict[str, object]] = {
+    "none": {},
+    "med": {"normal_loss_weight": 0.04, "depth_normal_weight": 0.02},
+    "strong": {"normal_loss_weight": 0.15, "depth_normal_weight": 0.05},
+}
+
+
+def floater_suppression_values(mode: str, *, has_normal_dir: bool = False) -> dict[str, object]:
+    """Return the knob bundle for --floater-suppression {none,med,strong}."""
+    values = dict(FLOATER_SUPPRESSION_PRESETS[mode])
+    if has_normal_dir:
+        values.update(FLOATER_SUPPRESSION_NORMAL_PRIORS[mode])
+    return values
+
+
 class _TrainerParser(argparse.ArgumentParser):
     def parse_args(self, args: Sequence[str] | None = None,
                    namespace: argparse.Namespace | None = None) -> argparse.Namespace:
-        """Fill in the chosen preset before argparse applies explicit flags."""
+        """Fill in the chosen presets before argparse applies explicit flags."""
         namespace = argparse.Namespace() if namespace is None else namespace
-        preset = self.parse_known_args(args, argparse.Namespace(**vars(namespace)))[0].preset
-        for key, value in preset_values(preset).items():
-            vars(namespace).setdefault(key, value)
+        caller_keys = set(vars(namespace))
+        known = self.parse_known_args(args, argparse.Namespace(**vars(namespace)))[0]
+        for key, value in preset_values(known.preset).items():
+            if key not in caller_keys:
+                vars(namespace)[key] = value
+        for key, value in floater_suppression_values(
+            known.floater_suppression,
+            has_normal_dir=bool(known.normal_dir),
+        ).items():
+            if key not in caller_keys:
+                vars(namespace)[key] = value
         vars(namespace).setdefault("evaluation", None)  # Preserve an explicit --no-evaluation.
         result = super().parse_args(args, namespace)
         if result.evaluation is None:
@@ -164,6 +229,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="prune any splat with s_max / min_cam_dist above this threshold regardless of opacity (0 = off).")
     parser.add_argument("--floater-prune-min-opacity", type=float, default=0.0,
                         help="in-loop floater prune opacity floor while healing steps remain (0 = off).")
+    parser.add_argument("--floater-suppression", choices=("none", "med", "strong"), default="none",
+                        help="anti-floater regularization and geometric pruning preset: "
+                             "none (default, all off), med (balanced haze/near-camera removal "
+                             "preserving fine detail), or strong (aggressive cleanup). "
+                             "Adds matched normal/depth-normal weights when --normal-dir is set. "
+                             "Explicit CLI flags override preset values.")
     parser.add_argument("--w-alpha", type=float, default=LossConfig.alpha_weight,
                     help="alpha loss weight; set > 0 for RGBA targets (e.g. 1.0)")
     parser.add_argument("--masks", type=str, default=None,
@@ -381,6 +452,30 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Cap focal length used for Mip-Splatting 3D filter (0 = auto). Prevents 48MP filter collapse into sensor noise.")
     _shared(parser, "sh_degree")
     _shared(parser, "sh_band_interval")
+    photometric = parser.add_argument_group(
+        "photometric appearance",
+        "Per-view / per-lens exposure, white balance, vignetting, and tone/color compensation "
+        "during training (exported PLY and normal evaluation renders remain neutral).")
+    photometric.add_argument("--appearance-mode", choices=("none", "ppisp", "bilateral_grid"),
+                             default="none",
+                             help="photometric appearance model: none (default), ppisp, or bilateral_grid")
+    photometric.add_argument("--appearance-start-iter", type=int, default=500,
+                             help="first training iteration to activate photometric appearance (default 500)")
+    photometric.add_argument("--appearance-lr", type=float, default=None,
+                             help="learning rate for photometric appearance parameters (default: model-specific)")
+    photometric.add_argument("--bilateral-grid-shape", type=str, default="16,16,8",
+                             help="3D bilateral grid dimensions W,H,L (each > 1, default '16,16,8')")
+    photometric.add_argument("--bilateral-tv-weight", type=float, default=0.05,
+                             help="3D total variation smoothness weight for bilateral_grid (default 0.05)")
+    photometric.add_argument("--bilateral-id-weight", type=float, default=0.01,
+                             help="identity regularization weight for bilateral_grid (default 0.01)")
+    photometric.add_argument("--ppisp-reg-weight", type=float, default=0.01,
+                             help="regularization weight for ppisp parameters (default 0.01)")
+    photometric.add_argument("--eval-fit-appearance", action="store_true", default=False,
+                             help="during --run-report evaluation, fit per-frame appearance on held-out "
+                                  "views (splats & lens frozen) and report fitted metrics alongside raw metrics")
+    photometric.add_argument("--eval-fit-iters", type=int, default=100,
+                             help="number of optimization steps per held-out view for --eval-fit-appearance (default 100)")
     parser.add_argument("--sample-mode", type=str, default="sadgs", choices=["ours", "sadgs"],
                     help="per-iteration train-camera draw. 'ours': "
                          "np.random.default_rng(seed).integers over the name-sorted "

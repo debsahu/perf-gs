@@ -25,6 +25,20 @@ class CameraSet:
     cameras: tuple[tuple[str, Camera], ...]
 
 
+def camera_principal_uv(camera: Camera) -> tuple[float, float]:
+    """Normalized full-frame principal point ``(cx / W, cy / H)`` from ``camera.proj_matrix``."""
+    p = camera.proj_matrix
+    return (0.5 * (1.0 + float(p[0, 2])), 0.5 * (1.0 + float(p[1, 2])))
+
+
+def compute_frame_lens_indices(images: Sequence[ColmapImageEntry]) -> tuple[int, tuple[int, ...]]:
+    """Map unique COLMAP ``camera_id``s in sorted order to dense ``0..num_lenses-1`` indices."""
+    unique_ids = sorted({int(getattr(img, "camera_id", 0)) for img in images})
+    mapping = {cid: idx for idx, cid in enumerate(unique_ids)}
+    indices = tuple(mapping[int(getattr(img, "camera_id", 0))] for img in images)
+    return max(1, len(unique_ids)), indices
+
+
 @dataclass(frozen=True)
 class SceneContext:
     colmapScene: ColmapDataset
@@ -38,6 +52,21 @@ class SceneContext:
     holdout_stride: int
     morton_min: np.ndarray
     morton_max: np.ndarray
+    num_lenses: int = 0
+    frame_lens_indices: tuple[int, ...] = ()
+    frame_principal_uvs: tuple[tuple[float, float], ...] = ()
+
+    def __post_init__(self) -> None:
+        images = getattr(self.colmapScene, "images", ())
+        if not self.frame_lens_indices and images:
+            num_lenses, lens_indices = compute_frame_lens_indices(images)
+            object.__setattr__(self, "num_lenses", num_lenses)
+            object.__setattr__(self, "frame_lens_indices", lens_indices)
+        elif self.num_lenses <= 0:
+            object.__setattr__(self, "num_lenses", 1)
+        if not self.frame_principal_uvs and images:
+            uvs = tuple(camera_principal_uv(img.camera) for img in images)
+            object.__setattr__(self, "frame_principal_uvs", uvs)
 
     def camera_sets(self) -> tuple[CameraSet, CameraSet]:
         return split_camera_sets(self.colmapScene.images, self.test_indices, self.train_indices)

@@ -36,6 +36,26 @@ class AppearanceConfig:
 
 
 @dataclass(frozen=True)
+class PhotometricAppearanceConfig:
+    """Per-frame/per-lens photometric appearance model (PPISP or bilateral grid)."""
+
+    mode: str = "none"                        # "none" | "ppisp" | "bilateral_grid"
+    start_iter: int = 500
+    lr: float | None = None
+    bilateral_grid_shape: tuple[int, int, int] = (16, 16, 8)
+    bilateral_tv_weight: float = 0.05
+    bilateral_id_weight: float = 0.01
+    ppisp_reg_weight: float = 0.01
+    ppisp_anchor_every: int = 50
+    eval_fit_appearance: bool = False
+    eval_fit_iters: int = 100
+
+    @property
+    def enabled(self) -> bool:
+        return self.mode != "none"
+
+
+@dataclass(frozen=True)
 class CompositorConfig:
     """Front-to-back extinction/compositing policy."""
     extinction_hardness: float = 1.0
@@ -124,11 +144,23 @@ class StbnVariables:
 
 
 @dataclass(frozen=True)
+class PhotometricVariables:
+    """Per-step photometric appearance context (frame, lens, crop rect, principal point, step)."""
+
+    frame_idx: int = 0
+    lens_idx: int = 0
+    uv_rect: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
+    principal_uv: tuple[float, float] = (0.5, 0.5)
+    step_number: int = 0
+
+
+@dataclass(frozen=True)
 class IterationContextualVariables:
     hardness_value: float
     sh_degree: int
     densification_variables: DensificationProperties | None = None
     contextual_stbn: StbnVariables | None = None
+    photometric: PhotometricVariables | None = None
 
 
 @dataclass

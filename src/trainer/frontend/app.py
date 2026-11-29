@@ -33,10 +33,11 @@ from trainer.backend.render.pipeline import (
 from trainer.config.config import (
     DensificationProperties,
     IterationContextualVariables,
+    PhotometricVariables,
     StbnVariables,
 )
 from trainer.config.config_types import DensificationMode, LearningRateRecipe
-from trainer.config.resolve import RunConfig, shader_specialization
+from trainer.config.resolve import RunConfig, photometric_config, shader_specialization
 from trainer.config.validation import parse_crop_scales, validate_training_config
 from trainer.data.hires_crops import HiResCropProvider, select_crop_scale
 from trainer.data.parallel import map_ordered
@@ -222,6 +223,7 @@ class TrainingApplication:
             limit, bound = sort_pairs_ceiling(dispatch_groups_x(device), frame_tiles(width, height), memory)
             validate_training_config(self.args, n_cams=n_cams, n_train=len(train), n_test=len(test),
                                      max_sort_pairs_limit=limit, max_sort_pairs_bound=bound)
+            photometric_config(self.args)
 
         self.scene_context = scene = load_scene_context(self.args, prepared, validate=validate)
         self.config = RunConfig.from_args(self.args, scene.extent)
@@ -589,12 +591,15 @@ class TrainingApplication:
 
         from trainer.config.resolve import geometry_config
         geometry = geometry_config(args)
+        photometric = self._config.photometric
 
         def cost(capacity: int) -> int:
             shape = {"max_splats": capacity, "width": scene.width,
                      "height": scene.height, "sh_degree": args.sh_degree}
-            total = estimate_pipeline_bytes(module, structure_aware=structure, max_sort_pairs=args.max_sort_pairs,
-                                            geometry_config=geometry, **shape)
+            total = estimate_pipeline_bytes(
+                module, structure_aware=structure, max_sort_pairs=args.max_sort_pairs,
+                geometry_config=geometry, photometric_config=photometric,
+                num_frames=scene.camera_count, num_lenses=scene.num_lenses, **shape)
             if not args.no_viewer:
                 total += estimate_pipeline_bytes(module, viewer_only=True, **shape)
             return total + target_bytes
@@ -845,6 +850,7 @@ class TrainingApplication:
                     f"{views_word} view {done}/{total}", 0.05 + 0.5 * done / max(total, 1)),
                 checkpoint=self._training_runtime.viewer.checkpoint,
                 keep_masks=_keep_masks(self._targets),
+                eval_fit_appearance=bool(self._config.photometric.eval_fit_appearance),
             )
             psnr = quality.get("psnr_srgb") or 0.0
             psnr_lossmask = quality.get("psnr_srgb_lossmask")
@@ -914,9 +920,11 @@ class TrainingApplication:
             path = run_report_module.write_run_report(report, self.paths.root)
             fps = render.get("fps")
             views_label = "held-out views" if self.args.eval_holdout else "training views (eval=0)"
+            fitted_psnr = quality.get("psnr_srgb_appearance_fitted")
             print(f"[run-report] {len(per_view)} {views_label}  "
                   f"psnr={psnr:.3f} dB  ssim={quality.get('ssim_srgb') or 0.0:.4f}  "
-                  f"active={active_s:.1f}s (wall {result.wall_time_seconds:.1f}s, "
+                  + (f"fitted_psnr={fitted_psnr:.3f} dB  " if fitted_psnr is not None else "")
+                  + f"active={active_s:.1f}s (wall {result.wall_time_seconds:.1f}s, "
                   f"observation {result.observation_seconds:.1f}s)  "
                   f"n_g={count}"
                   + (f"  render={fps:.1f} fps" if fps else "")
@@ -1001,6 +1009,9 @@ class TrainingLoop:
         self.paths = paths
         self.priors = priors
         self.geom_from = int(getattr(args, "geom_from", 0) or 0)
+        self.photometric_config = config.photometric
+        self._frame_lens_indices = getattr(scene, "frame_lens_indices", None)
+        self._frame_principal_uvs = getattr(scene, "frame_principal_uvs", None)
 
         rng = np.random.default_rng(args.seed)
         self.sampler = CameraSampler(
@@ -1063,6 +1074,7 @@ class TrainingLoop:
             self.crop_from = 0
             self.crop_center_bias = 0.5
         self._step_camera = None
+        self._step_crop_uv = None
 
         self.training_step = 0
         self.gaussian_count = scene.initial_gaussian_count
@@ -1196,6 +1208,28 @@ class TrainingLoop:
             learning_rates, pipeline.loss.config = self.learning_rates.short_objective(
                 lr_step, learning_rates, pipeline.loss_config)
 
+        photometric_vars = None
+        if self.photometric_config.enabled:
+            lens_indices = self._frame_lens_indices
+            lens_idx = (
+                int(lens_indices[camera_index])
+                if lens_indices is not None and camera_index < len(lens_indices)
+                else 0
+            )
+            uvs = self._frame_principal_uvs
+            principal_uv = (
+                tuple(uvs[camera_index])
+                if uvs is not None and camera_index < len(uvs)
+                else (0.5, 0.5)
+            )
+            photometric_vars = PhotometricVariables(
+                frame_idx=camera_index,
+                lens_idx=lens_idx,
+                uv_rect=(0.0, 0.0, 1.0, 1.0),
+                principal_uv=principal_uv,
+                step_number=self.training_step,
+            )
+
         return IterationContext(
             step_number=self.training_step,
             camera_index=camera_index,  # 0-based; the COLMAP id in camera_entry is 1-indexed
@@ -1214,11 +1248,13 @@ class TrainingLoop:
                     track_screen_grad=self._tracks_screen_grad(self.training_step),
                 ),
                 contextual_stbn=self._stbn_variables(camera_index),
+                photometric=photometric_vars,
             ),
         )
 
     def _prepare_iteration(self, context: IterationContext) -> None:
         self._step_camera = None
+        self._step_crop_uv = None
         prefetch = getattr(self.target_textures, "prefetch", None)
         if prefetch is not None:
             # Compressed targets: keep this view and decode the sampler's next draws ahead.
@@ -1254,6 +1290,7 @@ class TrainingLoop:
                         context.camera_index, scale, self.crop_rng, self.crop_center_bias)
                     if sampled is not None:
                         self._step_camera, crop_rgba, crop_uv = sampled
+                        self._step_crop_uv = crop_uv
                         self.runtime.pipeline.targets.select(crop_rgba)
                         used_crop = True
         if not used_crop:
@@ -1299,6 +1336,11 @@ class TrainingLoop:
                     track_screen_grad=False,
                     track_blend_weight=False,
                 ),
+            )
+        if getattr(self, "_step_crop_uv", None) is not None and contextual.photometric is not None:
+            contextual = replace(
+                contextual,
+                photometric=replace(contextual.photometric, uv_rect=self._step_crop_uv),
             )
         with self.instrumentation.step(context, pipeline, self.runtime.queue_limiter):
             pipeline.train_step(cam, lrs=context.learning_rates, contextual=contextual)

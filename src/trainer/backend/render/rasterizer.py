@@ -19,8 +19,9 @@ from trainer.backend.memory.buffers import (
 from trainer.common.lens import COS4_SRGB_EXPONENT
 from trainer.config.config import IterationContextualVariables, RasterConfig
 from trainer.data.dataset import Camera
+from trainer.data.fisheye import CAMERA_DATA_BYTES, pack_camera_data
 
-_CAMERA_BYTES = 144   # CameraData: two 4x4 matrices + image size, padded to 16 bytes
+_CAMERA_BYTES = CAMERA_DATA_BYTES   # CameraData (48 floats, 192 bytes)
 
 
 class Rasterizer:
@@ -91,11 +92,7 @@ class Rasterizer:
             raise ValueError(
                 f"camera resolution {camera.image_size} does not match pipeline "
                 f"resolution {(self.width, self.height)}")
-        data = np.empty(36, dtype=np.float32)
-        data[0:16] = camera.view_matrix.flatten()
-        data[16:32] = camera.proj_matrix.flatten()
-        data[32:34] = np.array([self.width, self.height], dtype=np.float32)
-        data[34:36] = COS4_SRGB_EXPONENT * self.natural_vignetting, 0.0
+        data = pack_camera_data(camera, lens_exponent=COS4_SRGB_EXPONENT * self.natural_vignetting)
         self.camera_buffer.copy_from_numpy(np.ascontiguousarray(data.view(np.uint8)))
 
     def record(self, camera: Camera, contextual: IterationContextualVariables) -> None:

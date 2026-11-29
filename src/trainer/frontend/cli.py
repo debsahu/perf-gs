@@ -55,6 +55,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def build_parser() -> argparse.ArgumentParser:
     parser = _TrainerParser()
     parser.add_argument("--scene", help="scene folder to train or open in the hub")
+    parser.add_argument("--init-ply", type=str, default=None,
+                        help="optional PLY file supplying initial 3D points/colors in place of COLMAP points3D")
     _shared(parser, PRESET)
     _shared(parser, "iters")
     _shared(parser, "lr_recipe")
@@ -171,6 +173,13 @@ def build_parser() -> argparse.ArgumentParser:
                          "Exclusive with --w-alpha > 0 (the mask is stored in the target's alpha).")
     parser.add_argument("--invert-masks", action="store_true",
                     help="the --masks files use 255 = drop (0 = keep)")
+    parser.add_argument("--auto-fisheye-mask", action=argparse.BooleanOptionalAction, default=True,
+                    help="automatically detect and mask unilluminated fisheye corners/borders when --masks is not set "
+                         "(default: on; pass --no-auto-fisheye-mask to disable)")
+    parser.add_argument("--fisheye-mask-margin", type=float, default=0.09,
+                    help="inward radial vignette margin as a fraction of lens radius for --auto-fisheye-mask (default 0.09)")
+    parser.add_argument("--fisheye-mask-fov", type=float, default=0.0,
+                    help="optional optical FoV cutoff in degrees for --auto-fisheye-mask (0 = geometric/detected limit)")
     geometry = parser.add_argument_group(
         "depth and normal priors",
         "All off by default. Weights are Brush-equivalent: each image term is a mean over its "

@@ -53,6 +53,8 @@ def compute_floater_keep_mask(
 
     dropped_vis = 0
     if min_views > 0 and cameras:
+        from trainer.data.fisheye import project_fisheye_thin_prism
+
         Rs = np.stack([c.view_matrix[:3, :3] for c in cameras])
         ts = np.stack([c.view_matrix[:3, 3] for c in cameras])
         Ps = np.stack([c.proj_matrix for c in cameras])
@@ -61,14 +63,21 @@ def compute_floater_keep_mask(
         for i0 in range(0, n, chunk):
             sub = xyz[i0:i0 + chunk]
             vc = np.zeros(len(sub), dtype=np.int32)
-            for k in range(len(cameras)):
+            for k, cam in enumerate(cameras):
                 vs = sub @ Rs[k].T + ts[k]
-                z = vs[:, 2]
-                ok = z > float(z_near)
-                inv_z = np.where(ok, 1.0 / np.maximum(z, 1e-6), 0.0)
-                x_ndc = (Ps[k, 0, 0] * vs[:, 0] + Ps[k, 0, 2] * z) * inv_z
-                y_ndc = (Ps[k, 1, 1] * vs[:, 1] + Ps[k, 1, 2] * z) * inv_z
-                vc += (ok & (np.abs(x_ndc) <= 1.0) & (np.abs(y_ndc) <= 1.0))
+                if getattr(cam, "is_fisheye", False):
+                    uv, dist, ok = project_fisheye_thin_prism(vs, cam)
+                    w, h = cam.image_size
+                    vc += (ok & (dist > float(z_near))
+                           & (uv[:, 0] >= 0.0) & (uv[:, 0] < float(w))
+                           & (uv[:, 1] >= 0.0) & (uv[:, 1] < float(h)))
+                else:
+                    z = vs[:, 2]
+                    ok = z > float(z_near)
+                    inv_z = np.where(ok, 1.0 / np.maximum(z, 1e-6), 0.0)
+                    x_ndc = (Ps[k, 0, 0] * vs[:, 0] + Ps[k, 0, 2] * z) * inv_z
+                    y_ndc = (Ps[k, 1, 1] * vs[:, 1] + Ps[k, 1, 2] * z) * inv_z
+                    vc += (ok & (np.abs(x_ndc) <= 1.0) & (np.abs(y_ndc) <= 1.0))
             vis[i0:i0 + chunk] = vc
         m = vis < int(min_views)
         dropped_vis = int(m.sum())

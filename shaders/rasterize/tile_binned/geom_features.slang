@@ -27,7 +27,8 @@ void geomFeatures(
     if (cluster_visible[gid / CLUSTER_SIZE] == 0u) return;
     Gaussian3D g = gaussians[gid];
     float4x4 world_to_view = camera[0].view_matrix;
+    uint is_fisheye = (camera[0].camera_model != CAMERA_MODEL_PINHOLE) ? 1u : 0u;
     uint k = geomMinAxis(g.log_scale);
     float sgn = geomFacingSign(g.mean, g.rot_quat, world_to_view, k);
-    geom_data[gid] = geomFeature(g.mean, g.rot_quat, world_to_view, k, sgn, plane_depth);
+    geom_data[gid] = geomFeature(g.mean, g.rot_quat, world_to_view, k, sgn, plane_depth, is_fisheye);
 }

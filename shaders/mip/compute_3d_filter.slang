@@ -80,10 +80,10 @@ void computeMip3DFilter(
 
         float3 vs;
         float2 px;
-        float clip_w;
-        projectMeanToPixel(mean, cam.view_matrix, cam.proj_matrix, cam.image_size, vs, px, clip_w);
-        float z = vs.z;
-        if (z <= 0.2)
+        float depth_val;
+        projectMeanToPixelCam(mean, cam, vs, px, depth_val);
+        float d = (cam.camera_model == CAMERA_MODEL_PINHOLE) ? vs.z : depth_val;
+        if (d <= 0.2)
             continue;
 
         // In-screen test with Mip-Splatting's 1.15x margin.
@@ -95,7 +95,7 @@ void computeMip3DFilter(
         if (!in_screen)
             continue;
 
-        min_z = min(min_z, z);
+        min_z = min(min_z, d);
         any_valid = true;
     }
 

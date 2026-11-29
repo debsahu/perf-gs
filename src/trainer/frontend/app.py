@@ -81,10 +81,11 @@ from trainer.frontend.viewer.viewer_control import ViewerSession
 _PROCESS_STARTED_AT = time.time()
 
 
-def require_loss_mask(args, pipeline) -> None:
-    """--masks needs the LOSS_MASK shaders; without them the masks would be silently ignored."""
-    if getattr(args, "masks", None) and not getattr(pipeline, "loss_mask", False):
-        raise RuntimeError("--masks is set but the training pipeline was compiled without LOSS_MASK, "
+def require_loss_mask(args, pipeline, targets=None) -> None:
+    """Loss masks need the LOSS_MASK shaders; without them the masks would be silently ignored."""
+    masked = bool(getattr(args, "masks", None)) or bool(targets is not None and getattr(targets, "masked", False))
+    if masked and not getattr(pipeline, "loss_mask", False):
+        raise RuntimeError("loss masks are active but the training pipeline was compiled without LOSS_MASK, "
                            "so the masks would be ignored")
 
 
@@ -104,7 +105,8 @@ def load_priors(args, scene):
                         native_sizes=[getattr(e, "native_size", None) for e in images],
                         depth_dir=depth_dir, normal_dir=normal_dir,
                         normal_encoding=getattr(args, "normal_encoding", "gray128"),
-                        cache_views=2, decode_workers=2, train_indices=list(scene.train_indices))
+                        cache_views=2, decode_workers=2, train_indices=list(scene.train_indices),
+                        cameras=[e.camera for e in images])
 
 
 def require_geometry(args, pipeline, priors) -> None:
@@ -226,15 +228,20 @@ class TrainingApplication:
         self._write_resolved_config()
         self._prepare_target_dataset()
         if getattr(self.args, "auto_lens", False):
-            start = time.perf_counter()
-            from trainer.data.lens_calibration import fit_lens_strength
-            indices = {scene.colmapScene.images[i].image_name: i for i in scene.train_indices}
-            strength, count = fit_lens_strength(Path(scene_dir), indices, self.targets.srgb,
-                                                _keep_masks(self.targets))
-            self.args.lens_strength = strength
-            self._write_resolved_config()
-            print("[auto-lens] " + json.dumps(dict(beta=strength, fit_contrasts=count,
-                                                  total_wall_s=time.perf_counter() - start)), flush=True)
+            if any(e.camera.is_fisheye for e in scene.colmapScene.images):
+                self.args.lens_strength = 0.0
+                self._write_resolved_config()
+                print("[auto-lens] skipped on fisheye cameras", flush=True)
+            else:
+                start = time.perf_counter()
+                from trainer.data.lens_calibration import fit_lens_strength
+                indices = {scene.colmapScene.images[i].image_name: i for i in scene.train_indices}
+                strength, count = fit_lens_strength(Path(scene_dir), indices, self.targets.srgb,
+                                                    _keep_masks(self.targets))
+                self.args.lens_strength = strength
+                self._write_resolved_config()
+                print("[auto-lens] " + json.dumps(dict(beta=strength, fit_contrasts=count,
+                                                      total_wall_s=time.perf_counter() - start)), flush=True)
 
     def start_training(self) -> None:
         try:
@@ -486,6 +493,9 @@ class TrainingApplication:
             masks_dir=getattr(self.args, "masks", None),
             invert_masks=bool(getattr(self.args, "invert_masks", False)),
             residency="compressed" if self.args.image_residency == "compressed" else "decoded",
+            auto_fisheye_mask=bool(getattr(self.args, "auto_fisheye_mask", True)),
+            fisheye_mask_margin=float(getattr(self.args, "fisheye_mask_margin", 0.09)),
+            fisheye_mask_fov=float(getattr(self.args, "fisheye_mask_fov", 0.0)),
         )
         if self.args.write_ground_truths:
             self.targets.write_ground_truths(self.paths.cameras)
@@ -500,7 +510,10 @@ class TrainingApplication:
 
     def slang_session(self) -> Any:
         """The Slang session compiling the shader specialization of the current args."""
-        return self.slang_sessions.session_for(shader_specialization(self.args))
+        spec = shader_specialization(self.args)
+        if getattr(self, "targets", None) is not None and getattr(self.targets, "masked", False) and not spec.loss_mask:
+            spec = replace(spec, loss_mask=True)
+        return self.slang_sessions.session_for(spec)
 
     def _create_pipeline_for_scene(self, scene: SceneContext) -> None:
         """Build the training pipeline for a loaded scene (device must exist)."""
@@ -515,7 +528,7 @@ class TrainingApplication:
             initial_state=scene.colmapScene.initial_points,
             slang_session=session,
         )
-        require_loss_mask(self.args, self.pipeline)
+        require_loss_mask(self.args, self.pipeline, getattr(self, "targets", None))
         require_geometry(self.args, self.pipeline, getattr(self, "priors", None))
         strength = getattr(self.args, "lens_strength", None)
         self._pipeline.rasterizer.natural_vignetting = self.args.natural_vignetting if strength is None else strength
@@ -523,6 +536,8 @@ class TrainingApplication:
         train_cams = [e.camera for e in train_entries]
         crop_scales = parse_crop_scales(getattr(self.args, "crop_scales", "") or "")
         max_scale = max(crop_scales) if crop_scales else 1.0
+        if any(c.is_fisheye for c in train_cams) and max_scale > 1.0:
+            raise ValueError("--crop-scales > 1 is not supported on fisheye cameras.")
         max_native_ratio = max(
             (min((e.native_camera or e.camera).image_size[0] / float(scene.width),
                  (e.native_camera or e.camera).image_size[1] / float(scene.height))

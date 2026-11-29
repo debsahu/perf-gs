@@ -26,6 +26,7 @@ from trainer.frontend.cli import build_parser
 # replaced by the single --densify-mode choice (default "structure_aware").
 EXPECTED_DEFAULTS = {
     "scene": "datasets/360_v2/bicycle",
+    "init_ply": None,
     "preset": "balanced",
     "iters": 3000,
     "lr_recipe": "short",
@@ -59,6 +60,9 @@ EXPECTED_DEFAULTS = {
     # Per-image loss masks (off) and their polarity (255 = keep unless inverted).
     "masks": None,
     "invert_masks": False,
+    "auto_fisheye_mask": True,
+    "fisheye_mask_margin": 0.09,
+    "fisheye_mask_fov": 0.0,
     "opacity_reg": 0.0,
     "scale_reg": 0.0,
     "needle_reg": 0.0,

@@ -65,10 +65,11 @@ void geomBackward(
         float4 dL_df = float4(geomFromFixed(seed_nx), geomFromFixed(seed_ny),
                               geomFromFixed(seed_nz), geomFromFixed(seed_s));
         float4x4 world_to_view = camera[0].view_matrix;
+        uint is_fisheye = (camera[0].camera_model != CAMERA_MODEL_PINHOLE) ? 1u : 0u;
         float sgn = geomFacingSign(g.mean, g.rot_quat, world_to_view, k);
         var dp_mean = diffPair(g.mean);
         var dp_quat = diffPair(g.rot_quat);
-        bwd_diff(geomFeature)(dp_mean, dp_quat, world_to_view, k, sgn, plane_depth, dL_df);
+        bwd_diff(geomFeature)(dp_mean, dp_quat, world_to_view, k, sgn, plane_depth, is_fisheye, dL_df);
         grad_mean_x[gid] = grad_mean_x[gid] + geomToFixed(dp_mean.d.x);
         grad_mean_y[gid] = grad_mean_y[gid] + geomToFixed(dp_mean.d.y);
         grad_mean_z[gid] = grad_mean_z[gid] + geomToFixed(dp_mean.d.z);

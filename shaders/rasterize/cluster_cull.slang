@@ -122,12 +122,31 @@ void cullClustersFrustum(
     uint c = dtid.x;
     if (c >= num_clusters) return;
 
-    // Row-major matrices: mul(proj, view) maps world -> clip.
-    float4x4 mvp = mul(camera[0].proj_matrix, camera[0].view_matrix);
-    float4 planes[6];
-    extractFrustumPlanes(mvp, planes);
-
     float3 bmin = cluster_aabb_min[c].xyz;
     float3 bmax = cluster_aabb_max[c].xyz;
-    cluster_visible[c] = aabbInFrustum(bmin, bmax, planes) ? 1u : 0u;
+    if (camera[0].camera_model == CAMERA_MODEL_PINHOLE)
+    {
+        // Row-major matrices: mul(proj, view) maps world -> clip.
+        float4x4 mvp = mul(camera[0].proj_matrix, camera[0].view_matrix);
+        float4 planes[6];
+        extractFrustumPlanes(mvp, planes);
+        cluster_visible[c] = aabbInFrustum(bmin, bmax, planes) ? 1u : 0u;
+    }
+    else
+    {
+        // View-cone test in view space around bounding sphere: safe across >180 deg fisheye FoV.
+        float3 center_vs = mul(camera[0].view_matrix, float4(0.5 * (bmin + bmax), 1.0)).xyz;
+        float rad = 0.5 * length(bmax - bmin);
+        float dist = length(center_vs);
+        if (dist <= rad + 1e-4)
+        {
+            cluster_visible[c] = 1u;
+        }
+        else
+        {
+            float theta_c = acos(clamp(center_vs.z / dist, -1.0, 1.0));
+            float ang_rad = asin(clamp(rad / dist, 0.0, 1.0));
+            cluster_visible[c] = ((theta_c - ang_rad) <= camera[0].max_theta) ? 1u : 0u;
+        }
+    }
 }

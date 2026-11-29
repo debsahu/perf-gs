@@ -188,7 +188,7 @@ Select **Quality+** in the hub or add `--preset quality+` to the training comman
 
 ## Fork additions
 
-This fork extends upstream `perf-gs` with full blend-weight geometry backpropagation, geometric floater suppression, FP32 regularization, high-resolution virtual crops, per-image loss masks, deterministic densification, large-scene memory guards, and Apple Silicon / MoltenVK support.
+This fork extends upstream `perf-gs` with full blend-weight geometry backpropagation, native 3DGUT fisheye cameras with automatic circle/oval masking, custom PLY seeding (`--init-ply`), geometric floater suppression, FP32 regularization, high-resolution virtual crops, per-image loss masks, deterministic densification, large-scene memory guards, and Apple Silicon / MoltenVK support.
 
 ### In-loop geometric floater pruning
 
@@ -239,19 +239,31 @@ Masked-out pixels contribute no color/SSIM gradient and do not drive densificati
 
 ### Native fisheye cameras (3DGUT) & custom PLY initialization
 
-Supports COLMAP `THIN_PRISM_FISHEYE`, `OPENCV_FISHEYE`, `RADIAL_FISHEYE`, and `SIMPLE_RADIAL_FISHEYE` cameras natively without pinhole undistortion, while keeping pinhole (`camera_model == 0`) execution unchanged:
+Supports COLMAP `THIN_PRISM_FISHEYE`, `OPENCV_FISHEYE`, `RADIAL_FISHEYE`, and `SIMPLE_RADIAL_FISHEYE` cameras natively without pinhole undistortion, while keeping pinhole (`camera_model == 0`) execution bit-identical:
+
+| flag | default | what it does |
+|---|---|---|
+| `--init-ply` | none | external PLY (`x,y,z` + `red,green,blue` or `f_dc_0..2`) used instead of `sparse/0/points3D` |
+| `--auto-fisheye-mask` / `--no-auto-fisheye-mask` | `true` | fits a clean geometric circle/oval mask per fisheye lens from sampled frames when `--masks` is omitted and routes it into `LOSS_MASK` |
+| `--fisheye-mask-margin` | `0.09` | inward radial trim fraction from the detected dark border to exclude camera bezel/rim halo (e.g. `0.04–0.05` for wider outer FoV, `0.09` default) |
+| `--fisheye-mask-fov` | `0.0` | optional full-FoV angular cutoff in degrees (`0` = geometric/detected limit) |
 
 - **Differentiable 3DGUT projection:** Uses a 7-sigma-point Unscented Transform (`shaders/primitives/gaussian/project.slang`) for fields of view past 180° (`z <= 0`), view-cone cluster culling, Mip-Splatting 3D filter computation, structure-aware densification scoring, and geometry-prior ray unprojection.
-- **Custom point-cloud seed (`--init-ply`):** Initialize 3D Gaussians from an external PLY (`x,y,z` + `red,green,blue` or `f_dc_0..2`) instead of `sparse/0/points3D`.
-- **Automatic fisheye mask (`--auto-fisheye-mask`, on by default):** When `--masks` is not provided, automatically fits a clean geometric circle/oval per fisheye sensor from sampled frames (flood-filling dark corners with an inward radial `--fisheye-mask-margin`, default `0.09`, and optional `--fisheye-mask-fov` cutoff) and routes it into `LOSS_MASK`. Pass `--no-auto-fisheye-mask` to disable. Note: rig/operator cutouts inside the circle still require explicit `--masks`.
-- **Fisheye guards:** Automatically skips `--stereo-init` and `--auto-lens` on fisheye views, and rejects `--crop-scales > 1`.
+- **Fisheye guards:** Automatically skips `--stereo-init` and `--auto-lens` on fisheye views, and rejects `--crop-scales > 1`. Note: captures with an operator/monopod inside the lens circle still need explicit `--masks`.
 
 ```bash
+# Operator-free 360 capture (e.g. DJI Avata 360) — auto circle/oval masking needs no --masks folder
+python -m trainer.frontend.app --scene SCENE --init-ply dense/seed.ply \
+    --width 1280 --height 1280 --mip-splatting
+
+# Dual-fisheye rig with operator/monopod & Spirula normals (e.g. Osmo 360 v1)
 python -m trainer.frontend.app --scene SCENE --init-ply dense/seed.ply \
     --width 1280 --height 1280 --masks masks/ --normal-dir normals/ \
     --normal-encoding spirula --normal-loss-weight 0.1 --depth-normal-weight 0.05 \
     --flatten-loss-weight 1.0 --mip-splatting
 ```
+
+Tests: `tests/test_fisheye.py` (COLMAP fisheye loading, `--init-ply`, round-trip unprojection, >90° GPU forward pass, 3DGUT finite-difference gradients with/without Mip-Splatting, `GEOM_PRIORS`, and auto-masking).
 
 ### Combined normals + anti-floater example
 

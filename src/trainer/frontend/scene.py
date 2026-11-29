@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from trainer.backend.densify.morton import morton_bounds
+from trainer.config.validation import ConfigError, parse_crop_scales
 from trainer.data.colmap import ColmapDataset, ColmapImageEntry, load_colmap, require_some_mask
 from trainer.data.dataset import Camera
 
@@ -66,7 +67,8 @@ def load_scene_context(args: argparse.Namespace, prepared: ColmapDataset | None 
     seeding, so a refused run costs no triangulation."""
     if prepared is None:
         colmap_scene = load_colmap(args.scene, width=args.width, height=args.height,
-                                  downsample=args.downsample, init_opacity=args.init_opacity)
+                                  downsample=args.downsample, init_opacity=args.init_opacity,
+                                  init_ply=getattr(args, "init_ply", None))
     else:
         # Stereo appends by replacing arrays in this dictionary. Each run starts from the imported cloud.
         colmap_scene = replace(prepared, initial_points=prepared.initial_points.copy())
@@ -80,17 +82,23 @@ def load_scene_context(args: argparse.Namespace, prepared: ColmapDataset | None 
     test_indices, train_indices = holdout_split(camera_count, stride, bool(args.eval_holdout))
     if validate is not None:
         validate(camera_count, train_indices, test_indices, width, height)
+    has_fisheye = any(image.camera.is_fisheye for image in colmap_scene.images)
+    if has_fisheye and max(parse_crop_scales(getattr(args, "crop_scales", "") or ""), default=1.0) > 1.0:
+        raise ConfigError("--crop-scales > 1 is not supported on fisheye cameras.")
     if getattr(args, "stereo_init", False) and initial_count < args.max_splats:
-        from trainer.data.stereo import DEFAULT_SEED_LIMIT, seed_from_stereo
-        limit = min(DEFAULT_SEED_LIMIT, args.max_splats - initial_count)
-        masks = getattr(args, "masks", None)
-        if masks:
-            # The target dataset refuses a mask directory that matches no image; refuse it before triangulating.
-            require_some_mask(Path(masks), [image.image_name for image in colmap_scene.images])
-        # Loss masks drop seeds on masked pixels; without them the call is unchanged.
-        mask_kwargs = ({"masks_dir": Path(masks), "invert_masks": bool(getattr(args, "invert_masks", False))}
-                       if masks else {})
-        initial_count += seed_from_stereo(colmap_scene, train_indices, limit=limit, **mask_kwargs)
+        if has_fisheye:
+            print("[stereo-init] skipped on fisheye cameras", flush=True)
+        else:
+            from trainer.data.stereo import DEFAULT_SEED_LIMIT, seed_from_stereo
+            limit = min(DEFAULT_SEED_LIMIT, args.max_splats - initial_count)
+            masks = getattr(args, "masks", None)
+            if masks:
+                # The target dataset refuses a mask directory that matches no image; refuse it before triangulating.
+                require_some_mask(Path(masks), [image.image_name for image in colmap_scene.images])
+            # Loss masks drop seeds on masked pixels; without them the call is unchanged.
+            mask_kwargs = ({"masks_dir": Path(masks), "invert_masks": bool(getattr(args, "invert_masks", False))}
+                           if masks else {})
+            initial_count += seed_from_stereo(colmap_scene, train_indices, limit=limit, **mask_kwargs)
     if args.eval_holdout:
         print(f"[eval] holdout protocol ON (stride={stride}): "
               f"{len(train_indices)} train / {len(test_indices)} test cameras. "

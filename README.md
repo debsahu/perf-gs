@@ -237,6 +237,22 @@ Masked-out pixels contribute no color/SSIM gradient and do not drive densificati
 - **Deterministic densification:** Prefix-sum child slot allocation replaces atomic reservations, and `--cap-order {hash,index}` (`hash` default) picks a spatially uniform parent subset when hitting `--max-splats`.
 - **Large-scene memory & dispatch guards:** `--image-residency compressed` keeps encoded image files in host RAM (`--target-prefetch`, default `4`), training targets stay `uint8`, storage buffers stay within 4 GiB, raster checkpoints split into 4 GiB chunks (and the viewer writes none), and `--max-sort-pairs` is bounded by device dispatch width.
 
+### Native fisheye cameras (3DGUT) & custom PLY initialization
+
+Supports COLMAP `THIN_PRISM_FISHEYE`, `OPENCV_FISHEYE`, `RADIAL_FISHEYE`, and `SIMPLE_RADIAL_FISHEYE` cameras natively without pinhole undistortion, while keeping pinhole (`camera_model == 0`) execution unchanged:
+
+- **Differentiable 3DGUT projection:** Uses a 7-sigma-point Unscented Transform (`shaders/primitives/gaussian/project.slang`) for fields of view past 180° (`z <= 0`), view-cone cluster culling, Mip-Splatting 3D filter computation, structure-aware densification scoring, and geometry-prior ray unprojection.
+- **Custom point-cloud seed (`--init-ply`):** Initialize 3D Gaussians from an external PLY (`x,y,z` + `red,green,blue` or `f_dc_0..2`) instead of `sparse/0/points3D`.
+- **Automatic fisheye mask (`--auto-fisheye-mask`, on by default):** When `--masks` is not provided, automatically fits a clean geometric circle/oval per fisheye sensor from sampled frames (flood-filling dark corners with an inward radial `--fisheye-mask-margin`, default `0.09`, and optional `--fisheye-mask-fov` cutoff) and routes it into `LOSS_MASK`. Pass `--no-auto-fisheye-mask` to disable. Note: rig/operator cutouts inside the circle still require explicit `--masks`.
+- **Fisheye guards:** Automatically skips `--stereo-init` and `--auto-lens` on fisheye views, and rejects `--crop-scales > 1`.
+
+```bash
+python -m trainer.frontend.app --scene SCENE --init-ply dense/seed.ply \
+    --width 1280 --height 1280 --masks masks/ --normal-dir normals/ \
+    --normal-encoding spirula --normal-loss-weight 0.1 --depth-normal-weight 0.05 \
+    --flatten-loss-weight 1.0 --mip-splatting
+```
+
 ### Combined normals + anti-floater example
 
 ```bash

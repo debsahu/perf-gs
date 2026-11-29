@@ -44,8 +44,63 @@ def _quat_wxyz_to_rotmat(q: np.ndarray) -> np.ndarray:
     ], dtype=np.float64)
 
 
+_COLMAP_MODEL_SPECS = {
+    0: ("SIMPLE_PINHOLE", 3),
+    1: ("PINHOLE", 4),
+    2: ("SIMPLE_RADIAL", 4),
+    3: ("RADIAL", 5),
+    4: ("OPENCV", 8),
+    5: ("OPENCV_FISHEYE", 8),
+    6: ("FULL_OPENCV", 12),
+    7: ("FOV", 5),
+    8: ("SIMPLE_RADIAL_FISHEYE", 4),
+    9: ("RADIAL_FISHEYE", 5),
+    10: ("THIN_PRISM_FISHEYE", 12),
+    11: ("RAD_TAN_THIN_PRISM_FISHEYE", 16),
+}
+
+
+def _camera_record(model: str, width: int, height: int, params: list[float]) -> dict:
+    """Normalize supported COLMAP pinhole and fisheye camera models to one record shape."""
+    camera_model = "pinhole"
+    dist_k = (0.0, 0.0, 0.0, 0.0)
+    dist_tp = (0.0, 0.0, 0.0, 0.0)
+    if model == "SIMPLE_PINHOLE":
+        f_, cx, cy = params
+        fx = fy = f_
+    elif model == "PINHOLE":
+        fx, fy, cx, cy = params
+    elif model == "OPENCV_FISHEYE":
+        fx, fy, cx, cy, k1, k2, k3, k4 = params
+        camera_model = "fisheye_thin_prism"
+        dist_k = (k1, k2, k3, k4)
+    elif model == "SIMPLE_RADIAL_FISHEYE":
+        f_, cx, cy, k1 = params
+        fx = fy = f_
+        camera_model = "fisheye_thin_prism"
+        dist_k = (k1, 0.0, 0.0, 0.0)
+    elif model == "RADIAL_FISHEYE":
+        f_, cx, cy, k1, k2 = params
+        fx = fy = f_
+        camera_model = "fisheye_thin_prism"
+        dist_k = (k1, k2, 0.0, 0.0)
+    elif model == "THIN_PRISM_FISHEYE":
+        fx, fy, cx, cy, k1, k2, p1, p2, k3, k4, sx1, sy1 = params
+        camera_model = "fisheye_thin_prism"
+        dist_k = (k1, k2, k3, k4)
+        dist_tp = (p1, p2, sx1, sy1)
+    else:
+        raise ValueError(f"unsupported COLMAP camera model {model}")
+    return {
+        "model": model, "camera_model": camera_model,
+        "width": int(width), "height": int(height),
+        "fx": float(fx), "fy": float(fy), "cx": float(cx), "cy": float(cy),
+        "dist_k": dist_k, "dist_tp": dist_tp,
+    }
+
+
 def _parse_cameras(path: Path) -> dict[int, dict]:
-    """Return dict of camera_id -> {model, width, height, fx, fy, cx, cy}."""
+    """Return dict of camera_id -> {model, camera_model, width, height, fx, fy, cx, cy, dist_k, dist_tp}."""
     cameras: dict[int, dict] = {}
     with path.open("r") as f:
         for line in f:
@@ -58,17 +113,7 @@ def _parse_cameras(path: Path) -> dict[int, dict]:
             width = int(parts[2])
             height = int(parts[3])
             params = [float(p) for p in parts[4:]]
-            if model == "SIMPLE_PINHOLE":
-                f_, cx, cy = params
-                fx = fy = f_
-            elif model == "PINHOLE":
-                fx, fy, cx, cy = params
-            else:
-                raise ValueError(f"unsupported COLMAP camera model {model}")
-            cameras[cam_id] = {
-                "model": model, "width": width, "height": height,
-                "fx": fx, "fy": fy, "cx": cx, "cy": cy,
-            }
+            cameras[cam_id] = _camera_record(model, width, height, params)
     return cameras
 
 
@@ -153,25 +198,15 @@ def _parse_cameras_bin(path: Path) -> dict[int, dict]:
         num_cameras = struct.unpack("<Q", f.read(8))[0]
         for _ in range(num_cameras):
             cam_id, model_id, w, h = struct.unpack("<iIQQ", f.read(24))
-            # Model IDs: 0=SIMPLE_PINHOLE(3), 1=PINHOLE(4), ...
-            if model_id == 0:
-                params = struct.unpack("<3d", f.read(24))
-                fx = fy = params[0]
-                cx, cy = params[1], params[2]
-                model = "SIMPLE_PINHOLE"
-            elif model_id == 1:
-                params = struct.unpack("<4d", f.read(32))
-                fx, fy, cx, cy = params
-                model = "PINHOLE"
-            else:
-                # Skip unknown models — read param count from model table
-                num_params = {2: 4, 3: 5, 4: 5, 5: 12}.get(model_id, 4)
-                f.read(num_params * 8)
+            spec = _COLMAP_MODEL_SPECS.get(model_id)
+            if spec is None:
+                raise ValueError(f"unsupported binary COLMAP camera model id {model_id}")
+            model, num_params = spec
+            params = list(struct.unpack(f"<{num_params}d", f.read(num_params * 8)))
+            try:
+                cameras[cam_id] = _camera_record(model, int(w), int(h), params)
+            except ValueError:
                 continue
-            cameras[cam_id] = {
-                "model": model, "width": int(w), "height": int(h),
-                "fx": fx, "fy": fy, "cx": cx, "cy": cy,
-            }
     return cameras
 
 
@@ -228,12 +263,35 @@ def _parse_points3d_bin(path: Path) -> tuple[np.ndarray, np.ndarray]:
     return positions, rgb
 
 
+def _load_init_ply(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Load (positions (N, 3) float32, srgb colors (N, 3) float32 in [0, 1]) from a PLY seed."""
+    from plyfile import PlyData
+    v = PlyData.read(str(path))["vertex"]
+    names = set(v.data.dtype.names or ())
+    pts = np.stack([np.asarray(v["x"], dtype=np.float32),
+                    np.asarray(v["y"], dtype=np.float32),
+                    np.asarray(v["z"], dtype=np.float32)], axis=-1)
+    if {"red", "green", "blue"} <= names:
+        rgb = np.stack([np.asarray(v["red"], dtype=np.float32),
+                        np.asarray(v["green"], dtype=np.float32),
+                        np.asarray(v["blue"], dtype=np.float32)], axis=-1) / 255.0
+    elif {"f_dc_0", "f_dc_1", "f_dc_2"} <= names:
+        fdc = np.stack([np.asarray(v["f_dc_0"], dtype=np.float32),
+                        np.asarray(v["f_dc_1"], dtype=np.float32),
+                        np.asarray(v["f_dc_2"], dtype=np.float32)], axis=-1)
+        rgb = np.clip(fdc * _SH_C0 + 0.5, 0.0, 1.0)
+    else:
+        rgb = np.full((len(pts), 3), 0.5, dtype=np.float32)
+    return pts, rgb.astype(np.float32)
+
+
 def load_colmap(
     scene_dir: Path | str,
     width: int | None = None,
     height: int | None = None,
     downsample: int | None = 1,
     init_opacity: float = 0.1,
+    init_ply: Path | str | None = None,
 ) -> ColmapDataset:
     scene_dir = Path(scene_dir)
     if downsample is None:
@@ -267,6 +325,9 @@ def load_colmap(
         cams = _parse_cameras_bin(sparse_dir / "cameras.bin")
         imgs = _parse_images_bin(sparse_dir / "images.bin")
         pts3d, pts_colors = _parse_points3d_bin(sparse_dir / "points3D.bin")
+
+    if init_ply is not None:
+        pts3d, pts_colors = _load_init_ply(Path(init_ply))
 
     imgs = sorted(imgs, key=lambda r: r["name"])
 
@@ -319,10 +380,16 @@ def load_colmap(
             cx=cam["cx"] * sx, cy=cam["cy"] * sy,
             width=width, height=height,
         )
+        camera_model = cam.get("camera_model", "pinhole")
+        dist_k = cam.get("dist_k", (0.0, 0.0, 0.0, 0.0))
+        dist_tp = cam.get("dist_tp", (0.0, 0.0, 0.0, 0.0))
         camera = Camera(
             view_matrix=view.astype(np.float32),
             proj_matrix=proj.astype(np.float32),
             image_size=(width, height),
+            camera_model=camera_model,
+            dist_k=dist_k,
+            dist_tp=dist_tp,
         )
         nat_w, nat_h = int(cam["width"]), int(cam["height"])
         nat_proj = _projection_matrix(
@@ -333,6 +400,9 @@ def load_colmap(
             view_matrix=view.astype(np.float32),
             proj_matrix=nat_proj.astype(np.float32),
             image_size=(nat_w, nat_h),
+            camera_model=camera_model,
+            dist_k=dist_k,
+            dist_tp=dist_tp,
         )
         image_entries.append(ColmapImageEntry(
             image_id=rec["image_id"], image_name=rec["name"], camera=camera,

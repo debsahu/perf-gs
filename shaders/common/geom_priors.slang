@@ -14,6 +14,7 @@
 #define GEOM_PRIORS 0
 #endif
 
+#include "camera.slang"
 #include "math.slang"
 
 // 64-bit fixed-point add from two 32-bit atomics: add the low word, carry into the high word.
@@ -55,16 +56,16 @@ float3 geomUnitAxis(uint k)
 
 // Per-splat geometry feature (n.xyz, s). k (the smallest-scale axis) and sgn (the facing sign)
 // are detached: they are chosen outside and passed in, so no gradient flows through the choice.
-// plane = 0: s = camera-frame z of the mean. plane = 1: s = dot(n, mean_cam), negative when the
-// normal faces the camera.
+// plane = 0: s = camera-frame z of the mean (or ||mean_cam|| for fisheye). plane = 1: s = dot(n, mean_cam).
 [Differentiable]
 float4 geomFeature(float3 mean, float4 rot_quat, no_diff float4x4 world_to_view,
-                   no_diff uint k, no_diff float sgn, no_diff uint plane)
+                   no_diff uint k, no_diff float sgn, no_diff uint plane, no_diff uint is_fisheye)
 {
     float3 mean_cam = mul(world_to_view, float4(mean, 1.0)).xyz;
     float3 axis_world = mul(matrixFromQuaternion(rot_quat), geomUnitAxis(k));
     float3 n = sgn * mul(float3x3(world_to_view), axis_world);
-    float s = (plane != 0u) ? dot(n, mean_cam) : mean_cam.z;
+    float center_d = (is_fisheye != 0u) ? sqrt(max(dot(mean_cam, mean_cam), 1e-12)) : mean_cam.z;
+    float s = (plane != 0u) ? dot(n, mean_cam) : center_d;
     return float4(n, s);
 }
 
@@ -77,12 +78,41 @@ float geomFacingSign(float3 mean, float4 rot_quat, float4x4 world_to_view, uint 
     return (dot(n, mean_cam) <= 0.0) ? 1.0 : -1.0;
 }
 
-// View ray through the pixel-space point uv (the pixel center is integer + 0.5), z = 1.
-float3 geomPixelRay(float2 uv, float4x4 proj, float2 image_size)
+// View ray through pixel-space point uv (pinhole: z = 1; fisheye: unit ray in camera frame, (0,0,0) if invalid).
+float3 geomPixelRay(float2 uv, CameraData cam)
 {
-    float2 center = (1.0 + float2(proj[0][2], proj[1][2])) * (0.5 * image_size);
-    float2 focal = float2(proj[0][0], proj[1][1]) * (0.5 * image_size);
-    return float3((uv - center) / focal, 1.0);
+    float2 center = (1.0 + float2(cam.proj_matrix[0][2], cam.proj_matrix[1][2])) * (0.5 * cam.image_size);
+    float2 focal = float2(cam.proj_matrix[0][0], cam.proj_matrix[1][1]) * (0.5 * cam.image_size);
+    if (cam.camera_model == CAMERA_MODEL_PINHOLE)
+        return float3((uv - center) / focal, 1.0);
+
+    float2 xd = (uv - center) / focal;
+    float k1 = cam.fisheye_k.x, k2 = cam.fisheye_k.y, k3 = cam.fisheye_k.z, k4 = cam.fisheye_k.w;
+    float p1 = cam.fisheye_tp.x, p2 = cam.fisheye_tp.y, sx1 = cam.fisheye_tp.z, sy1 = cam.fisheye_tp.w;
+    float ux = xd.x, uy = xd.y;
+    [unroll]
+    for (int it = 0; it < 6; ++it)
+    {
+        float r2 = ux * ux + uy * uy;
+        float radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * (k3 + r2 * k4)));
+        float drad = k1 + r2 * (2.0 * k2 + r2 * (3.0 * k3 + r2 * 4.0 * k4));
+        float fx_val = ux * radial + 2.0 * p1 * ux * uy + p2 * (r2 + 2.0 * ux * ux) + sx1 * r2 - xd.x;
+        float fy_val = uy * radial + 2.0 * p2 * ux * uy + p1 * (r2 + 2.0 * uy * uy) + sy1 * r2 - xd.y;
+        float j00 = radial + 2.0 * ux * ux * drad + 2.0 * p1 * uy + 6.0 * p2 * ux + 2.0 * sx1 * ux;
+        float j01 = 2.0 * ux * uy * drad + 2.0 * p1 * ux + 2.0 * p2 * uy + 2.0 * sx1 * uy;
+        float j10 = 2.0 * ux * uy * drad + 2.0 * p2 * uy + 2.0 * p1 * ux + 2.0 * sy1 * ux;
+        float j11 = radial + 2.0 * uy * uy * drad + 2.0 * p2 * ux + 6.0 * p1 * uy + 2.0 * sy1 * uy;
+        float det = j00 * j11 - j01 * j10;
+        if (abs(det) <= 1e-12) break;
+        float inv_det = 1.0 / det;
+        ux -= (j11 * fx_val - j01 * fy_val) * inv_det;
+        uy -= (-j10 * fx_val + j00 * fy_val) * inv_det;
+    }
+    float theta = sqrt(ux * ux + uy * uy);
+    if (theta > cam.max_theta)
+        return float3(0.0);
+    float sinc = (theta > 1e-4) ? (sin(theta) / theta) : (1.0 - theta * theta / 6.0);
+    return normalize(float3(ux * sinc, uy * sinc, cos(theta)));
 }
 
 // Prior normal codes (uint8 per component) to a unit vector. Code 128 decodes to exactly 0, so

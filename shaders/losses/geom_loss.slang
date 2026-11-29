@@ -79,10 +79,10 @@ void resolvePixel(uint2 q, RWTexture2D<float4> aux_image, RWTexture2D<float4> ou
 {
     float4 F = aux_image[q];
     float A = output_image[q].a;
-    float3 r = geomPixelRay(float2(q) + 0.5, cam.proj_matrix, cam.image_size);
+    float3 r = geomPixelRay(float2(q) + 0.5, cam);
     D = 0.0;
     nh = float3(0.0);
-    if (!(A >= f.min_alpha))
+    if (!(A >= f.min_alpha) || dot(r, r) < 0.5)
         return;
     float n2 = dot(F.xyz, F.xyz);
     if (n2 > NORMAL_MIN_LEN2)
@@ -161,6 +161,7 @@ bool dnValid(float D0, float D1, float D2, float3 nh0, float m0, float m1, float
     if (!(D0 > 0.0 && D1 > 0.0 && D2 > 0.0)) return false;
     if (dot(nh0, nh0) == 0.0) return false;
     if (m0 * m1 * m2 == 0.0) return false;
+    if (dot(r0, r0) < 0.5 || dot(r1, r1) < 0.5 || dot(r2, r2) < 0.5) return false;
     float3 P0 = D0 * r0;
     float3 c = cross(D2 * r2 - P0, D1 * r1 - P0);
     return length(c) > CROSS_MIN_LEN;
@@ -389,9 +390,9 @@ void geomResolve(
 #else
             float mu = 1.0, mv = 1.0;
 #endif
-            float3 r0 = geomPixelRay(float2(p) + 0.5, cam.proj_matrix, cam.image_size);
-            float3 ru = geomPixelRay(float2(pu) + 0.5, cam.proj_matrix, cam.image_size);
-            float3 rv = geomPixelRay(float2(pv) + 0.5, cam.proj_matrix, cam.image_size);
+            float3 r0 = geomPixelRay(float2(p) + 0.5, cam);
+            float3 ru = geomPixelRay(float2(pu) + 0.5, cam);
+            float3 rv = geomPixelRay(float2(pv) + 0.5, cam);
             if (dnValid(D, Du, Dv, nh, m, mu, mv, r0, ru, rv))
                 values[GS_VDN] = int64_t(1);
         }
@@ -460,8 +461,8 @@ void readResolved(int2 q, RWTexture2D<float4> geom_resolved, CameraData cam, uin
 #endif
                   out float D, out float3 nh, out float m, out float3 r)
 {
-    r = geomPixelRay(float2(q) + 0.5, cam.proj_matrix, cam.image_size);
-    if (q.x < 0 || q.y < 0 || uint(q.x) >= frame_dim.x || uint(q.y) >= frame_dim.y)
+    r = geomPixelRay(float2(q) + 0.5, cam);
+    if (dot(r, r) < 0.5 || q.x < 0 || q.y < 0 || uint(q.x) >= frame_dim.x || uint(q.y) >= frame_dim.y)
     {
         D = 0.0; nh = float3(0.0); m = 0.0;
         return;

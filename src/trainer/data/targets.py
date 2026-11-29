@@ -323,7 +323,10 @@ class TargetDataset:
     def __init__(self, scene: ColmapDataset, width: int, height: int, use_alpha: bool,
                  masks_dir: str | Path | None = None, invert_masks: bool = False,
                  residency: str = "decoded", cache_views: int = DEFAULT_CACHE_VIEWS,
-                 decode_workers: int | None = None) -> None:
+                 decode_workers: int | None = None, *,
+                 auto_fisheye_mask: bool = False,
+                 fisheye_mask_margin: float = 0.09,
+                 fisheye_mask_fov: float = 0.0) -> None:
         """``residency``: ``decoded`` holds every target decoded (the stream and gpu image
         residencies); ``compressed`` holds each as its encoded file bytes and decodes on demand
         into the same bytes, with ``cache_views`` decoded views kept beyond the prefetch window."""
@@ -379,6 +382,107 @@ class TargetDataset:
                   f"({'inverted, 255 = drop' if invert_masks else '255 = keep'}); "
                   f"{len(loaded) - len(kept)} without one keep every pixel; mean kept fraction "
                   f"{np.mean(kept):.3f}", flush=True)
+        elif auto_fisheye_mask and any(e.camera.is_fisheye for e in scene.images):
+            if use_alpha:
+                print("[masks] auto fisheye mask skipped (--w-alpha > 0 uses the target alpha channel)",
+                      flush=True)
+            else:
+                self._apply_auto_fisheye_masks(scene, width, height,
+                                               margin=fisheye_mask_margin, fov_degrees=fisheye_mask_fov)
+
+    def _apply_auto_fisheye_masks(self, scene: ColmapDataset, width: int, height: int, *,
+                                  margin: float, fov_degrees: float) -> None:
+        """Detect per-lens illuminated fisheye masks when --masks is not provided."""
+        import cv2
+        from trainer.data.fisheye import detect_fisheye_mask, fisheye_camera_group_key
+
+        groups: dict[tuple, list[int]] = {}
+        for i, entry in enumerate(scene.images):
+            if entry.camera.is_fisheye:
+                groups.setdefault(fisheye_camera_group_key(entry.camera), []).append(i)
+        if not groups:
+            return
+
+        group_masks: dict[tuple, np.ndarray] = {}
+        kept_fracs: list[float] = []
+        any_dropped = False
+        for key, idxs in groups.items():
+            pick_pos = np.linspace(0, len(idxs) - 1, min(16, len(idxs)), dtype=int)
+            sample_indices = [idxs[int(p)] for p in pick_pos]
+            if self._compressed:
+                sample_imgs = [
+                    decode_colmap_image(self._encoded[i][0], scene.images[i].image_name,
+                                        width, height, load_alpha=False)
+                    for i in sample_indices
+                ]
+            else:
+                sample_imgs = [self._srgb[i][..., :3] for i in sample_indices]
+            mask = detect_fisheye_mask(
+                sample_imgs,
+                scene.images[sample_indices[0]].camera,
+                margin=margin,
+                fov_degrees=fov_degrees,
+            )
+            group_masks[key] = mask
+            frac = float(np.count_nonzero(mask)) / mask.size
+            kept_fracs.append(frac)
+            if frac < 1.0:
+                any_dropped = True
+
+        if not any_dropped:
+            return
+
+        full_mask = np.full((height, width), 255, dtype=np.uint8)
+        encoded_by_key: dict[tuple, np.ndarray] = {}
+        if self._compressed:
+            for key, mask in group_masks.items():
+                ok, png = cv2.imencode(".png", mask)
+                if not ok:
+                    raise OSError("failed to encode auto fisheye loss mask")
+                encoded_by_key[key] = png
+
+        fisheye_count = 0
+        for i, entry in enumerate(scene.images):
+            if entry.camera.is_fisheye:
+                key = fisheye_camera_group_key(entry.camera)
+                fisheye_count += 1
+                if self._compressed:
+                    self._encoded[i] = (self._encoded[i][0], encoded_by_key[key])
+                else:
+                    mask = group_masks[key]
+                    img = self._srgb[i]
+                    if img.dtype == np.uint8:
+                        img[..., 3] = mask
+                    else:
+                        alpha = mask[..., None].astype(np.float32) * (1.0 / 255.0)
+                        if img.shape[2] == 3:
+                            self._srgb[i] = np.ascontiguousarray(np.concatenate([img, alpha], axis=-1))
+                        else:
+                            img[..., 3] = alpha[..., 0]
+                    self._channels[i] = 3
+            else:
+                if self._compressed:
+                    ok, png = cv2.imencode(".png", full_mask)
+                    if not ok:
+                        raise OSError("failed to encode fallback full mask")
+                    self._encoded[i] = (self._encoded[i][0], png)
+                else:
+                    img = self._srgb[i]
+                    if img.dtype == np.uint8:
+                        img[..., 3] = 255
+                    elif img.shape[2] == 3:
+                        self._srgb[i] = np.ascontiguousarray(
+                            np.concatenate([img, np.ones((height, width, 1), dtype=np.float32)], axis=-1))
+                    else:
+                        img[..., 3] = 1.0
+                    self._channels[i] = 3
+
+        self._masked = True
+        self.mask_count = fisheye_count
+        print(f"[masks] auto fisheye mask: {fisheye_count} of {len(scene.images)} fisheye views across "
+              f"{len(group_masks)} lens group(s) (margin={margin:.3f}"
+              f"{f', fov={fov_degrees:.1f}deg' if fov_degrees > 0 else ''}); "
+              f"mean kept fraction {float(np.mean(kept_fracs)):.3f}", flush=True)
 
     # ------------------------------------------------------------ compressed residency
 

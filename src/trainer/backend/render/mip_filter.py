@@ -11,8 +11,9 @@ from trainer.backend.compute.gpu import CommandRecorder
 from trainer.backend.compute.kernels import KernelLibrary
 from trainer.backend.memory.buffers import MipResources, PrimitiveStorage
 from trainer.data.dataset import Camera
+from trainer.data.fisheye import CAMERA_DATA_FLOATS, camera_intrinsics, pack_camera_data
 
-_CAMERA_FLOATS = 36   # view 4x4, proj 4x4, image size, 2 pad (CameraData)
+_CAMERA_FLOATS = CAMERA_DATA_FLOATS   # CameraData (48 floats, 192 bytes)
 
 
 class MipFilter:
@@ -45,12 +46,9 @@ class MipFilter:
         data = np.zeros((len(cameras), _CAMERA_FLOATS), dtype=np.float32)
         max_focal = 0.0
         for i, camera in enumerate(cameras):
-            data[i, 0:16] = camera.view_matrix.flatten()
-            data[i, 16:32] = camera.proj_matrix.flatten()
-            data[i, 32:34] = np.array(camera.image_size, dtype=np.float32)
-            # proj[0][0] = 2 fx / W
-            fx = abs(float(camera.proj_matrix[0, 0])) * float(camera.image_size[0]) * 0.5
-            max_focal = max(max_focal, fx)
+            data[i] = pack_camera_data(camera)
+            fx, fy, _, _ = camera_intrinsics(camera)
+            max_focal = max(max_focal, abs(fx), abs(fy))
         from trainer.backend.memory.buffers import check_storage_range
         check_storage_range("mip_cameras", data.nbytes)
         buffer = self._device.create_buffer(

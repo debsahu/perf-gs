@@ -21,7 +21,7 @@ def test_upload_gain_and_compositing_adjoint(strength):
                            camera_buffer=SimpleNamespace(copy_from_numpy=lambda blob: payloads.append(blob.copy())))
     Rasterizer.upload_camera(mock, camera)
     data = payloads[0].view(np.float32)
-    assert len(data) == 36 and data[35] == 0
+    assert len(data) == 48 and data.view(np.uint32)[35] == 0
     assert data[34] == np.float32(COS4_SRGB_EXPONENT * strength)
     if strength == 1:
         assert data[34].view(np.uint32) == 0xbf68ba2e  # accepted shader's folded floating-point constant

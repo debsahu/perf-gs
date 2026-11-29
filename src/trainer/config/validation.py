@@ -56,6 +56,12 @@ def validate_training_config(args: argparse.Namespace, *, n_cams: int, n_train: 
                           "target's alpha channel, so alpha supervision would train against the mask.")
     if getattr(args, "invert_masks", False) and not masks:
         raise ConfigError("--invert-masks needs --masks.")
+    fmargin = float(getattr(args, "fisheye_mask_margin", 0.09))
+    if not (0.0 <= fmargin < 0.5 and math.isfinite(fmargin)):
+        raise ConfigError(f"--fisheye-mask-margin must be in [0, 0.5), got {fmargin}.")
+    ffov = float(getattr(args, "fisheye_mask_fov", 0.0))
+    if not (0.0 <= ffov <= 360.0 and math.isfinite(ffov)):
+        raise ConfigError(f"--fisheye-mask-fov must be in [0, 360], got {ffov}.")
     validate_geometry(args)
 
     if args.iters < 1 and not (args.preset == "quality+" and args.iters == 0):

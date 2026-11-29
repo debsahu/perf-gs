@@ -135,31 +135,63 @@ void scoreStructureAware(
 
     float3 mean_vs;
     float2 mean_px;
-    float clip_w;
-    projectMeanToPixel(g.mean, cam.view_matrix, cam.proj_matrix, frame_dim, mean_vs, mean_px, clip_w);
-    if (mean_vs.z <= 0.0) return;   // behind camera; no observation this view
-    if (clip_w <= 0.0) return;      // behind clip plane
-
-    float3x3 J = projectionJacobian(mean_vs, cam.proj_matrix, frame_dim);
-
-    // A = J W R diag(scale). Its columns are the projected axis vectors v_k.
+    float len_vx, len_vy, len_vz;
+    float cov_xx, cov_xy, cov_yy;
     float3x3 W = float3x3(cam.view_matrix);
     float3x3 R = matrixFromQuaternion(g.rot_quat);
     float3 scale = exp(g.log_scale);
-    float3x3 RS = float3x3(
-        R[0][0] * scale.x, R[0][1] * scale.y, R[0][2] * scale.z,
-        R[1][0] * scale.x, R[1][1] * scale.y, R[1][2] * scale.z,
-        R[2][0] * scale.x, R[2][1] * scale.y, R[2][2] * scale.z
-    );
-    float3x3 A = mul(J, mul(W, RS));
 
-    float len_vx = sqrt(A[0][0] * A[0][0] + A[1][0] * A[1][0] + COV_DILATION);
-    float len_vy = sqrt(A[0][1] * A[0][1] + A[1][1] * A[1][1] + COV_DILATION);
-    float len_vz = sqrt(A[0][2] * A[0][2] + A[1][2] * A[1][2] + COV_DILATION);
+    if (cam.camera_model == CAMERA_MODEL_PINHOLE)
+    {
+        float clip_w;
+        projectMeanToPixel(g.mean, cam.view_matrix, cam.proj_matrix, frame_dim, mean_vs, mean_px, clip_w);
+        if (mean_vs.z <= 0.0) return;   // behind camera; no observation this view
+        if (clip_w <= 0.0) return;      // behind clip plane
 
-    float cov_xx = A[0][0] * A[0][0] + A[0][1] * A[0][1] + A[0][2] * A[0][2] + 0.3;
-    float cov_xy = A[0][0] * A[1][0] + A[0][1] * A[1][1] + A[0][2] * A[1][2];
-    float cov_yy = A[1][0] * A[1][0] + A[1][1] * A[1][1] + A[1][2] * A[1][2] + 0.3;
+        float3x3 J = projectionJacobian(mean_vs, cam.proj_matrix, frame_dim);
+        // A = J W R diag(scale). Its columns are the projected axis vectors v_k.
+        float3x3 RS = float3x3(
+            R[0][0] * scale.x, R[0][1] * scale.y, R[0][2] * scale.z,
+            R[1][0] * scale.x, R[1][1] * scale.y, R[1][2] * scale.z,
+            R[2][0] * scale.x, R[2][1] * scale.y, R[2][2] * scale.z
+        );
+        float3x3 A = mul(J, mul(W, RS));
+
+        len_vx = sqrt(A[0][0] * A[0][0] + A[1][0] * A[1][0] + COV_DILATION);
+        len_vy = sqrt(A[0][1] * A[0][1] + A[1][1] * A[1][1] + COV_DILATION);
+        len_vz = sqrt(A[0][2] * A[0][2] + A[1][2] * A[1][2] + COV_DILATION);
+
+        cov_xx = A[0][0] * A[0][0] + A[0][1] * A[0][1] + A[0][2] * A[0][2] + 0.3;
+        cov_xy = A[0][0] * A[1][0] + A[0][1] * A[1][1] + A[0][2] * A[1][2];
+        cov_yy = A[1][0] * A[1][0] + A[1][1] * A[1][1] + A[1][2] * A[1][2] + 0.3;
+    }
+    else
+    {
+        float depth_vs;
+        projectMeanToPixelCam(g.mean, cam, mean_vs, mean_px, depth_vs);
+        if (depth_vs <= 0.0) return;
+        float3x3 WR = mul(W, R);
+        float3 ax0 = float3(WR[0][0], WR[1][0], WR[2][0]) * scale.x;
+        float3 ax1 = float3(WR[0][1], WR[1][1], WR[2][1]) * scale.y;
+        float3 ax2 = float3(WR[0][2], WR[1][2], WR[2][2]) * scale.z;
+        float theta_cap = min(cam.max_theta + 0.15, 3.05);
+        float s0 = _safeSigmaStep(mean_vs, ax0, theta_cap);
+        float s1 = _safeSigmaStep(mean_vs, ax1, theta_cap);
+        float s2 = _safeSigmaStep(mean_vs, ax2, theta_cap);
+        float4 intrins = cameraIntrinsics(cam);
+        float2 v0 = (fisheyeThinPrismProject(mean_vs + s0 * ax0, intrins, cam.fisheye_k, cam.fisheye_tp)
+                   - fisheyeThinPrismProject(mean_vs - s0 * ax0, intrins, cam.fisheye_k, cam.fisheye_tp)) * (0.5 / s0);
+        float2 v1 = (fisheyeThinPrismProject(mean_vs + s1 * ax1, intrins, cam.fisheye_k, cam.fisheye_tp)
+                   - fisheyeThinPrismProject(mean_vs - s1 * ax1, intrins, cam.fisheye_k, cam.fisheye_tp)) * (0.5 / s1);
+        float2 v2 = (fisheyeThinPrismProject(mean_vs + s2 * ax2, intrins, cam.fisheye_k, cam.fisheye_tp)
+                   - fisheyeThinPrismProject(mean_vs - s2 * ax2, intrins, cam.fisheye_k, cam.fisheye_tp)) * (0.5 / s2);
+        len_vx = sqrt(dot(v0, v0) + COV_DILATION);
+        len_vy = sqrt(dot(v1, v1) + COV_DILATION);
+        len_vz = sqrt(dot(v2, v2) + COV_DILATION);
+        cov_xx = v0.x * v0.x + v1.x * v1.x + v2.x * v2.x + 0.3;
+        cov_xy = v0.x * v0.y + v1.x * v1.y + v2.x * v2.y;
+        cov_yy = v0.y * v0.y + v1.y * v1.y + v2.y * v2.y + 0.3;
+    }
 
     // Cholesky of the 2D covariance (as in SADGS).
     float L11 = sqrt(max(cov_xx, 1e-6));

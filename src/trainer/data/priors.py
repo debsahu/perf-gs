@@ -274,17 +274,22 @@ class NormalCheck:
 
 
 def measure_normals(codes: np.ndarray, intrinsics: tuple[float, float, float, float],
-                    image_wh: tuple[int, int]) -> NormalCheck:
+                    image_wh: tuple[int, int], *, camera=None) -> NormalCheck:
     """Facing and length statistics of one map; rays from the camera scaled to the prior grid.
     The test is the per-pixel view ray, never the optical axis."""
-    fx, fy, cx, cy = intrinsics
     ph, pw = codes.shape[:2]
     sx, sy = pw / image_wh[0], ph / image_wh[1]
     n = decode_normal_codes(codes[..., :3]).astype(np.float64)
     length = np.linalg.norm(n, axis=-1)
     valid = length > 0.5
     u, v = np.meshgrid(np.arange(pw) + 0.5, np.arange(ph) + 0.5)
-    ray = np.stack([(u / sx - cx) / fx, (v / sy - cy) / fy, np.ones_like(u)], axis=-1)
+    if camera is not None and getattr(camera, "is_fisheye", False):
+        from trainer.data.fisheye import unproject_fisheye_rays
+        ray, ray_valid = unproject_fisheye_rays(u / sx, v / sy, camera)
+        valid = valid & ray_valid
+    else:
+        fx, fy, cx, cy = intrinsics
+        ray = np.stack([(u / sx - cx) / fx, (v / sy - cy) / fy, np.ones_like(u)], axis=-1)
     if not valid.any():
         return NormalCheck(0.0, 0.0, 0.0, 0.0, 0.0)
     facing = float(np.mean((n * ray).sum(-1)[valid] < 0.0))
@@ -293,13 +298,16 @@ def measure_normals(codes: np.ndarray, intrinsics: tuple[float, float, float, fl
 
 
 def check_normal_priors(views: Sequence[tuple[str, np.ndarray, tuple[float, float, float, float]]],
-                        image_wh: tuple[int, int]) -> list[NormalCheck]:
+                        image_wh: tuple[int, int], *, cameras: Sequence | None = None) -> list[NormalCheck]:
     """Hard error unless every checked map faces the camera and is unit length (no decoded normal longer than
     CHECK_MAX_LENGTH). A mostly invalid map is a warning. ``views`` = (name, gray128 codes, (fx, fy, cx, cy) at the
     image size)."""
     results = []
-    for name, codes, intrinsics in views:
-        c = measure_normals(codes, intrinsics, image_wh)
+    for idx, (name, codes, intrinsics) in enumerate(views):
+        cam = None if cameras is None else cameras[idx]
+        c = (measure_normals(codes, intrinsics, image_wh)
+             if cam is None else
+             measure_normals(codes, intrinsics, image_wh, camera=cam))
         results.append(c)
         print(f"[priors] normal check {name}: facing {c.facing:.6f}, valid {c.valid:.3f}, "
               f"|n| p1/p99/max {c.length_p01:.4f}/{c.length_p99:.4f}/{c.length_max:.4f}")
@@ -353,7 +361,8 @@ class PriorDataset:
                  native_sizes: Sequence[tuple[int, int] | None] | None = None,
                  depth_dir: str | Path | None = None, normal_dir: str | Path | None = None,
                  normal_encoding: str = "gray128", cache_views: int = 2, decode_workers: int = 2,
-                 check_normals: bool = True, train_indices: Sequence[int] | None = None) -> None:
+                 check_normals: bool = True, train_indices: Sequence[int] | None = None,
+                 cameras: Sequence | None = None) -> None:
         """Indexed like ``image_names``. With ``train_indices`` only those views' priors are matched, loaded and
         checked: a held-out view is never trained on, so its prior is never read."""
         self.image_wh = tuple(image_wh)
@@ -388,7 +397,8 @@ class PriorDataset:
                 have = [i for i in range(n) if self._normal[i] is not None]
                 picks = [have[i] for i in check_indices(len(have))]
                 check_normal_priors([(image_names[i], self._decode_normal(i), intrinsics[i]) for i in picks],
-                                    self.image_wh)
+                                    self.image_wh,
+                                    cameras=None if cameras is None else [cameras[i] for i in picks])
         self._cache = _DecodeCache(self._decode, cache_views, decode_workers)
 
     def _load(self, paths: list[Path | None], decode, keep_bytes) -> tuple[list[bytes | None], tuple[int, int]]:

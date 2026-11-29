@@ -78,6 +78,7 @@ EXPECTED_DEFAULTS = {
     "prune_haze_opacity": 0.35,
     "prune_max_ang": 0.0,
     "floater_prune_min_opacity": 0.0,
+    "floater_suppression": "none",
     "w_alpha": 0.0,
     "lambda_ssim": 0.3,
     "max_splats": 2_600_000,

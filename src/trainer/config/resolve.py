@@ -4,7 +4,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+import math
 from typing import TYPE_CHECKING
 
 from trainer.config.config import (
@@ -13,6 +14,7 @@ from trainer.config.config import (
     DensifyConfig,
     GeometryConfig,
     LossConfig,
+    PhotometricAppearanceConfig,
     RasterConfig,
     RegularizationConfig,
     ScheduleConfig,
@@ -21,6 +23,7 @@ from trainer.config.config import (
     StructureConfig,
 )
 from trainer.config.config_types import DensificationMode, LearningRateRecipe, SplatKernel
+from trainer.config.validation import ConfigError
 
 if TYPE_CHECKING:
     import argparse
@@ -70,6 +73,77 @@ def geometry_config(args: argparse.Namespace) -> GeometryConfig:
     )
 
 
+def parse_bilateral_grid_shape(spec: str | tuple[int, int, int] | list[int]) -> tuple[int, int, int]:
+    """Parse and validate ``--bilateral-grid-shape`` as 3 integers > 1."""
+    if isinstance(spec, (tuple, list)):
+        if len(spec) != 3:
+            raise ConfigError(f"--bilateral-grid-shape must have 3 ints > 1, got {spec!r}")
+        dims = []
+        for v in spec:
+            if isinstance(v, bool) or not isinstance(v, int) or v <= 1:
+                raise ConfigError(f"--bilateral-grid-shape dimensions must be ints > 1, got {spec!r}")
+            dims.append(int(v))
+        return (dims[0], dims[1], dims[2])
+    text = (spec or "").strip()
+    parts = [p.strip() for p in text.split(",")]
+    if len(parts) != 3 or any(not p for p in parts):
+        raise ConfigError(f"--bilateral-grid-shape must be 'W,H,L' (3 ints > 1), got {spec!r}")
+    dims = []
+    for part in parts:
+        try:
+            val = int(part)
+        except ValueError as exc:
+            raise ConfigError(f"--bilateral-grid-shape must be 3 ints > 1, got {spec!r}") from exc
+        if val <= 1:
+            raise ConfigError(f"--bilateral-grid-shape dimensions must be > 1, got {spec!r}")
+        dims.append(val)
+    return (dims[0], dims[1], dims[2])
+
+
+def photometric_config(args: argparse.Namespace) -> PhotometricAppearanceConfig:
+    """Resolve and validate the photometric appearance settings; defaults leave it off."""
+    g = getattr
+    mode = str(g(args, "appearance_mode", "none"))
+    if mode not in ("none", "ppisp", "bilateral_grid"):
+        raise ConfigError(f"--appearance-mode must be 'none', 'ppisp', or 'bilateral_grid', got {mode!r}")
+    start_iter = int(g(args, "appearance_start_iter", 500))
+    if start_iter < 0:
+        raise ConfigError(f"--appearance-start-iter must be >= 0, got {start_iter}")
+    raw_lr = g(args, "appearance_lr", None)
+    lr = None if raw_lr is None else float(raw_lr)
+    if lr is not None and not (lr > 0.0 and math.isfinite(lr)):
+        raise ConfigError(f"--appearance-lr must be finite and > 0, got {lr}")
+    grid_shape = parse_bilateral_grid_shape(g(args, "bilateral_grid_shape", "16,16,8"))
+    tv_weight = float(g(args, "bilateral_tv_weight", 0.05))
+    if not (tv_weight >= 0.0 and math.isfinite(tv_weight)):
+        raise ConfigError(f"--bilateral-tv-weight must be finite and >= 0, got {tv_weight}")
+    id_weight = float(g(args, "bilateral_id_weight", 0.01))
+    if not (id_weight >= 0.0 and math.isfinite(id_weight)):
+        raise ConfigError(f"--bilateral-id-weight must be finite and >= 0, got {id_weight}")
+    reg_weight = float(g(args, "ppisp_reg_weight", 0.01))
+    if not (reg_weight >= 0.0 and math.isfinite(reg_weight)):
+        raise ConfigError(f"--ppisp-reg-weight must be finite and >= 0, got {reg_weight}")
+    anchor_every = int(g(args, "ppisp_anchor_every", 50))
+    if anchor_every < 1:
+        raise ConfigError(f"ppisp_anchor_every must be >= 1, got {anchor_every}")
+    eval_fit = bool(g(args, "eval_fit_appearance", False))
+    eval_fit_iters = int(g(args, "eval_fit_iters", 100))
+    if eval_fit_iters < 1:
+        raise ConfigError(f"--eval-fit-iters must be >= 1, got {eval_fit_iters}")
+    return PhotometricAppearanceConfig(
+        mode=mode,
+        start_iter=start_iter,
+        lr=lr,
+        bilateral_grid_shape=grid_shape,
+        bilateral_tv_weight=tv_weight,
+        bilateral_id_weight=id_weight,
+        ppisp_reg_weight=reg_weight,
+        ppisp_anchor_every=anchor_every,
+        eval_fit_appearance=eval_fit,
+        eval_fit_iters=eval_fit_iters,
+    )
+
+
 @dataclass(frozen=True)
 class RunConfig:
     """Every config object of one run, resolved from its arguments and scene extent."""
@@ -88,6 +162,7 @@ class RunConfig:
     # Scale and rotation LR multipliers at the first and the last step.
     scale_rotation_lr_decay: tuple[float, float]
     geometry: GeometryConfig = GeometryConfig()
+    photometric: PhotometricAppearanceConfig = field(default_factory=PhotometricAppearanceConfig)
 
     @classmethod
     def from_args(cls, args: argparse.Namespace, scene_extent: float) -> RunConfig:
@@ -146,6 +221,7 @@ class RunConfig:
                                    else args.position_lr_max_steps),
             scale_rotation_lr_decay=scale_rotation_lr_decay,
             geometry=geometry_config(args),
+            photometric=photometric_config(args),
         )
 
 

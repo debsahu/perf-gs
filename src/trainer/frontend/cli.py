@@ -381,6 +381,30 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Cap focal length used for Mip-Splatting 3D filter (0 = auto). Prevents 48MP filter collapse into sensor noise.")
     _shared(parser, "sh_degree")
     _shared(parser, "sh_band_interval")
+    photometric = parser.add_argument_group(
+        "photometric appearance",
+        "Per-view / per-lens exposure, white balance, vignetting, and tone/color compensation "
+        "during training (exported PLY and normal evaluation renders remain neutral).")
+    photometric.add_argument("--appearance-mode", choices=("none", "ppisp", "bilateral_grid"),
+                             default="none",
+                             help="photometric appearance model: none (default), ppisp, or bilateral_grid")
+    photometric.add_argument("--appearance-start-iter", type=int, default=500,
+                             help="first training iteration to activate photometric appearance (default 500)")
+    photometric.add_argument("--appearance-lr", type=float, default=None,
+                             help="learning rate for photometric appearance parameters (default: model-specific)")
+    photometric.add_argument("--bilateral-grid-shape", type=str, default="16,16,8",
+                             help="3D bilateral grid dimensions W,H,L (each > 1, default '16,16,8')")
+    photometric.add_argument("--bilateral-tv-weight", type=float, default=0.05,
+                             help="3D total variation smoothness weight for bilateral_grid (default 0.05)")
+    photometric.add_argument("--bilateral-id-weight", type=float, default=0.01,
+                             help="identity regularization weight for bilateral_grid (default 0.01)")
+    photometric.add_argument("--ppisp-reg-weight", type=float, default=0.01,
+                             help="regularization weight for ppisp parameters (default 0.01)")
+    photometric.add_argument("--eval-fit-appearance", action="store_true", default=False,
+                             help="during --run-report evaluation, fit per-frame appearance on held-out "
+                                  "views (splats & lens frozen) and report fitted metrics alongside raw metrics")
+    photometric.add_argument("--eval-fit-iters", type=int, default=100,
+                             help="number of optimization steps per held-out view for --eval-fit-appearance (default 100)")
     parser.add_argument("--sample-mode", type=str, default="sadgs", choices=["ours", "sadgs"],
                     help="per-iteration train-camera draw. 'ours': "
                          "np.random.default_rng(seed).integers over the name-sorted "

@@ -37,14 +37,15 @@ class AppearanceConfig:
 
 @dataclass(frozen=True)
 class PhotometricAppearanceConfig:
-    """Per-frame/per-lens photometric appearance model (PPISP or bilateral grid)."""
+    """Per-frame/per-lens photometric appearance model (PPISP, bilateral grid, or chained)."""
 
-    mode: str = "none"                        # "none" | "ppisp" | "bilateral_grid"
+    mode: str = "none"                        # "none" | "ppisp" | "bilateral_grid" | "bilateral_ppisp" | "ppisp_bilateral"
     start_iter: int = 500
     lr: float | None = None
     bilateral_grid_shape: tuple[int, int, int] = (16, 16, 8)
     bilateral_tv_weight: float = 0.05
     bilateral_id_weight: float = 0.01
+    bilateral_delay_iters: int = 500
     ppisp_reg_weight: float = 0.01
     ppisp_anchor_every: int = 50
     eval_fit_appearance: bool = False

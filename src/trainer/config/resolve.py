@@ -104,8 +104,11 @@ def photometric_config(args: argparse.Namespace) -> PhotometricAppearanceConfig:
     """Resolve and validate the photometric appearance settings; defaults leave it off."""
     g = getattr
     mode = str(g(args, "appearance_mode", "none"))
-    if mode not in ("none", "ppisp", "bilateral_grid"):
-        raise ConfigError(f"--appearance-mode must be 'none', 'ppisp', or 'bilateral_grid', got {mode!r}")
+    valid_modes = ("none", "ppisp", "bilateral_grid", "bilateral_ppisp", "ppisp_bilateral")
+    if mode not in valid_modes:
+        raise ConfigError(
+            f"--appearance-mode must be one of {', '.join(valid_modes)}, got {mode!r}"
+        )
     start_iter = int(g(args, "appearance_start_iter", 500))
     if start_iter < 0:
         raise ConfigError(f"--appearance-start-iter must be >= 0, got {start_iter}")
@@ -120,6 +123,9 @@ def photometric_config(args: argparse.Namespace) -> PhotometricAppearanceConfig:
     id_weight = float(g(args, "bilateral_id_weight", 0.01))
     if not (id_weight >= 0.0 and math.isfinite(id_weight)):
         raise ConfigError(f"--bilateral-id-weight must be finite and >= 0, got {id_weight}")
+    delay_iters = int(g(args, "bilateral_delay_iters", 500))
+    if delay_iters < 0:
+        raise ConfigError(f"--bilateral-delay-iters must be >= 0, got {delay_iters}")
     reg_weight = float(g(args, "ppisp_reg_weight", 0.01))
     if not (reg_weight >= 0.0 and math.isfinite(reg_weight)):
         raise ConfigError(f"--ppisp-reg-weight must be finite and >= 0, got {reg_weight}")
@@ -137,6 +143,7 @@ def photometric_config(args: argparse.Namespace) -> PhotometricAppearanceConfig:
         bilateral_grid_shape=grid_shape,
         bilateral_tv_weight=tv_weight,
         bilateral_id_weight=id_weight,
+        bilateral_delay_iters=delay_iters,
         ppisp_reg_weight=reg_weight,
         ppisp_anchor_every=anchor_every,
         eval_fit_appearance=eval_fit,

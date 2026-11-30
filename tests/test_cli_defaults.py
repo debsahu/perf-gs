@@ -188,6 +188,7 @@ EXPECTED_DEFAULTS = {
     # Photometric appearance compensation (--appearance-mode): off by default.
     "appearance_mode": "none",
     "appearance_start_iter": 500,
+    "bilateral_delay_iters": 500,
     "appearance_lr": None,
     "bilateral_grid_shape": "16,16,8",
     "bilateral_tv_weight": 0.05,

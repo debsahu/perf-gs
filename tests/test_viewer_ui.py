@@ -557,6 +557,29 @@ def test_optional_paths_round_trip_and_auto_sync_weights():
     validate_training_config(out_args, n_cams=16, n_train=14, n_test=2)
 
 
+def test_resolution_controls_round_trip_through_cli_args():
+    args = build_parser().parse_args(["--downsample", "1", "--width", "1280", "--height", "1280"])
+    setup = TrainingSetup.from_args(args)
+    assert setup.get_downsample() == 1
+    assert setup.get_width() == 1280
+    assert setup.get_height() == 1280
+    assert setup.resolution_summary() == "1280x1280"
+
+    setup.set_width(0)
+    setup.set_height(0)
+    assert setup.resolution_summary() == "1x"
+
+    setup.set_downsample_index(0)  # auto
+    assert setup.get_downsample() is None
+    assert setup.resolution_summary() == "auto"
+
+    setup.set_downsample_index(2)  # 2x (half)
+    out = build_parser().parse_args([])
+    changes = setup.apply_to(out)
+    assert any(c.startswith("downsample:") for c in changes)
+    assert out.downsample == 2 and out.width is None and out.height is None
+
+
 class _KeyEvent:
     """Minimal stand-in for ``spy.KeyboardEvent`` (no window/device needed)."""
 

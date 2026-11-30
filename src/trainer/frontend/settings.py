@@ -172,6 +172,12 @@ FLOATER_SUPPRESSION_NORMAL_PRIORS: dict[str, dict[str, Any]] = {
 }
 
 OPTIONAL_PATHS: tuple[str, ...] = ("init_ply", "masks", "normal_dir", "depth_dir")
+DOWNSAMPLE_CHOICES: tuple[tuple[str, int | None], ...] = (
+    ("auto (4x / 2x indoor)", None),
+    ("1x (full)", 1),
+    ("2x (half)", 2),
+    ("4x (quarter)", 4),
+)
 
 
 def floater_suppression_values(mode: str, *, has_normal_dir: bool = False) -> dict[str, Any]:
@@ -297,13 +303,20 @@ SETTINGS: tuple[Setting, ...] = (
             help="Cap focal length used for Mip-Splatting 3D filter (0 = auto). Prevents 48MP filter collapse into sensor noise.",
             minimum=0.0, maximum=20_000.0, speed=50.0, fmt="%.0f", note="0 = auto"),
     Setting("appearance_mode", "appearance compensation", "appearance", str, default="none",
-            choices=("none", "ppisp", "bilateral_grid"),
-            about="Per-view/lens exposure, white balance, and tone compensation; exported PLY stays neutral.",
-            help="photometric appearance model: none (default), ppisp, or bilateral_grid"),
+            choices=("none", "ppisp", "bilateral_grid", "bilateral_ppisp", "ppisp_bilateral"),
+            about="Per-view/lens exposure, WB, & tone compensation (ppisp_bilateral = Spirula chain); PLY stays neutral.",
+            help="photometric appearance model: none (default), ppisp, bilateral_grid, "
+                 "bilateral_ppisp (9-ch linear-light PPISP grid), or ppisp_bilateral "
+                 "(global zero-mean PPISP chained into a residual 9-ch PPISP bilateral grid)"),
     Setting("appearance_start_iter", "appearance start iter", "appearance", int, default=500,
             about="First training iteration to activate photometric appearance compensation.",
             help="first training iteration to activate photometric appearance (default 500)",
             minimum=0, maximum=200_000, speed=25),
+    Setting("bilateral_delay_iters", "chained grid delay iters", "appearance", int, default=500,
+            about="Steps after appearance start before the residual bilateral grid activates in ppisp_bilateral.",
+            help="iterations after --appearance-start-iter before Stage 2 residual bilateral grid "
+                 "activates in ppisp_bilateral mode (default 500)",
+            minimum=0, maximum=50_000, speed=25),
     Setting("ppisp_reg_weight", "PPISP reg weight", "appearance", float, default=0.01,
             about="Zero-mean anchoring & smoothness regularization weight for PPISP.",
             help="regularization weight for ppisp parameters (default 0.01)",
@@ -630,6 +643,9 @@ class TrainingSetup:
         self._lock = threading.Lock()
         self._values: dict[str, Any] = {s.setting_name: s.coerce(s.default) for s in SETTINGS}
         self._paths: dict[str, str | None] = {key: None for key in OPTIONAL_PATHS}
+        self._downsample: int | None = None
+        self._width: int = 0
+        self._height: int = 0
         if values:
             for dest, value in values.items():
                 self.set(dest, value)
@@ -643,7 +659,63 @@ class TrainingSetup:
             raw = getattr(args, key, None)
             with setup._lock:
                 setup._paths[key] = str(raw).strip() if raw and str(raw).strip() else None
+        raw_ds = getattr(args, "downsample", None)
+        raw_w = getattr(args, "width", None)
+        raw_h = getattr(args, "height", None)
+        with setup._lock:
+            setup._downsample = None if raw_ds is None else int(raw_ds)
+            setup._width = max(0, min(16384, int(raw_w))) if raw_w else 0
+            setup._height = max(0, min(16384, int(raw_h))) if raw_h else 0
         return setup
+
+    @staticmethod
+    def downsample_labels() -> list[str]:
+        return [label for label, _ in DOWNSAMPLE_CHOICES]
+
+    def get_downsample(self) -> int | None:
+        with self._lock:
+            return self._downsample
+
+    def downsample_index(self) -> int:
+        val = self.get_downsample()
+        for i, (_, factor) in enumerate(DOWNSAMPLE_CHOICES):
+            if factor == val:
+                return i
+        return 0
+
+    def set_downsample_index(self, index: int) -> int | None:
+        _, factor = DOWNSAMPLE_CHOICES[int(index) % len(DOWNSAMPLE_CHOICES)]
+        with self._lock:
+            self._downsample = factor
+        return factor
+
+    def get_width(self) -> int:
+        with self._lock:
+            return self._width
+
+    def set_width(self, value: int) -> int:
+        clamped = max(0, min(16384, int(value)))
+        with self._lock:
+            self._width = clamped
+        return clamped
+
+    def get_height(self) -> int:
+        with self._lock:
+            return self._height
+
+    def set_height(self, value: int) -> int:
+        clamped = max(0, min(16384, int(value)))
+        with self._lock:
+            self._height = clamped
+        return clamped
+
+    def resolution_summary(self) -> str:
+        w, h, ds = self.get_width(), self.get_height(), self.get_downsample()
+        if w > 0 or h > 0:
+            w_str = str(w) if w > 0 else "auto"
+            h_str = str(h) if h > 0 else "auto"
+            return f"{w_str}x{h_str}"
+        return f"{ds}x" if ds is not None else "auto"
 
     def get(self, dest: str) -> Any:
         with self._lock:
@@ -747,4 +819,16 @@ class TrainingSetup:
             if old_path != new_path:
                 changes.append(f"{key}: {old_path or '-'} -> {new_path or '-'}")
             setattr(args, key, new_path)
+        new_ds = self.get_downsample()
+        old_ds = getattr(args, "downsample", None)
+        if old_ds != new_ds:
+            changes.append(f"downsample: {old_ds if old_ds is not None else 'auto'} -> "
+                           f"{new_ds if new_ds is not None else 'auto'}")
+        setattr(args, "downsample", new_ds)
+        for dim_key, new_dim in (("width", self.get_width() or None),
+                                 ("height", self.get_height() or None)):
+            old_dim = getattr(args, dim_key, None)
+            if old_dim != new_dim:
+                changes.append(f"{dim_key}: {old_dim or 'auto'} -> {new_dim or 'auto'}")
+            setattr(args, dim_key, new_dim)
         return changes

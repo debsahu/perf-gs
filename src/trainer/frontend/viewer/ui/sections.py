@@ -222,6 +222,14 @@ def training_section(panel: Panel, view: View, actions: Actions, setup: Training
     if setup is not None:
         for key in RUN_SETTINGS:
             _setting_widget(panel, view, setup, SETTINGS_MAP[key], visible=lambda: view.show_run_settings)
+        panel.combo(
+            "Downsample",
+            setup.downsample_labels(),
+            setup.downsample_index,
+            setup.set_downsample_index,
+            enabled=lambda: view.can_configure,
+            visible=lambda: view.show_run_settings,
+        )
         panel.button("Start Training", actions.start_training, enabled=lambda: view.can_start_training,
                      visible=lambda: view.show_run_settings and not view.has_result)
         _retrain_button(panel, view, actions, visible=lambda: view.next_run_setup and view.show_run_settings)
@@ -370,6 +378,7 @@ def configuration_section(panel: Panel, view: View, setup: TrainingSetup, *,
         return view.show_run_settings
 
     panel.checkbox("Advanced training settings", show_all, toggle_all, visible=available)
+    _resolution_section(panel, view, setup, visible=lambda: available() and show_all())
     if actions is not None:
         _optional_inputs_section(panel, view, setup, actions, visible=lambda: available() and show_all())
     for group_key, title in GROUPS:
@@ -379,6 +388,23 @@ def configuration_section(panel: Panel, view: View, setup: TrainingSetup, *,
                                visible=lambda: available() and show_all()):
                 for setting in settings:
                     _setting_widget(panel, view, setup, setting)
+
+
+def _resolution_section(panel: Panel, view: View, setup: TrainingSetup,
+                        *, visible: Callable[[], bool]) -> None:
+    """Explicit training width/height overrides (0 preserves Downsample / auto)."""
+    def editable() -> bool:
+        return view.can_configure
+
+    with panel.section("RESOLUTION",
+                       label=titled("RESOLUTION", setup.resolution_summary),
+                       visible=visible):
+        note(panel, "Auto downsample uses 4x (2x on indoor Mip-NeRF 360). Force width/height overrides downsample.",
+             lines=3)
+        panel.drag_int("  force width   (0 = auto)", setup.get_width, setup.set_width,
+                       minimum=0, maximum=16384, speed=16.0, enabled=editable)
+        panel.drag_int("  force height   (0 = auto)", setup.get_height, setup.set_height,
+                       minimum=0, maximum=16384, speed=16.0, enabled=editable)
 
 
 def _optional_inputs_summary(setup: TrainingSetup) -> str:

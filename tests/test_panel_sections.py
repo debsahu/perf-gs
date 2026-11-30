@@ -224,11 +224,12 @@ def test_start_training_is_the_primary_action_on_a_ready_dataset() -> None:
     panel, view, recorder = build(session, "training")
     ready(session)
     view.sample()
-    assert panel.screen().splitlines()[:5] == [
+    assert panel.screen().splitlines()[:6] == [
         "Preset",
         "Iterations",
         "Appearance compensation",
         "Floater suppression",
+        "Downsample",
         "Start Training",
     ]
     button = panel.find("Start Training")
@@ -504,8 +505,8 @@ def test_every_editable_parameter_is_offered_exactly_once() -> None:
     panel, _, _ = build(session, "configuration")
     controls = [w for w in panel.widgets
                 if w.kind in ("combo", "checkbox", "drag_int", "drag_float")]
-    # +1 for the disclosure checkbox itself.
-    assert len(controls) == len(SETTINGS) + 1
+    # +1 for disclosure checkbox, +1 Downsample combo, +2 force width/height drag_ints.
+    assert len(controls) == len(SETTINGS) + 4
 
 
 def test_every_parameter_says_what_it_does() -> None:
@@ -551,6 +552,15 @@ def test_fork_quick_controls_and_optional_input_pickers() -> None:
         "pick_normal_dir",
         "pick_depth_dir",
     ]
+
+    ds_combo = panel.only("combo", caption="Downsample")
+    assert ds_combo.shown and ds_combo.enabled
+    ds_combo.change(1)
+    assert session.setup.get_downsample() == 1
+
+    res = next(w for w in panel.of("section") if w.label.startswith("RESOLUTION"))
+    assert res.shown
+    assert session.setup.resolution_summary() == "1x"
 
 
 def test_a_parameter_edit_updates_the_next_run() -> None:

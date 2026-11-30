@@ -362,6 +362,7 @@ def build_parser() -> argparse.ArgumentParser:
         "during training (exported PLY and normal evaluation renders remain neutral).")
     _shared(photometric, "appearance_mode")
     _shared(photometric, "appearance_start_iter")
+    _shared(photometric, "bilateral_delay_iters")
     photometric.add_argument("--appearance-lr", type=float, default=None,
                              help="learning rate for photometric appearance parameters (default: model-specific)")
     photometric.add_argument("--bilateral-grid-shape", type=str, default="16,16,8",

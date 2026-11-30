@@ -580,6 +580,26 @@ def test_resolution_controls_round_trip_through_cli_args():
     assert out.downsample == 2 and out.width is None and out.height is None
 
 
+def test_eval_holdout_checkbox_round_trips_and_validates():
+    from trainer.config.validation import validate_training_config
+
+    args = build_parser().parse_args(["--eval", "0"])
+    setup = TrainingSetup.from_args(args)
+    assert setup.get_eval_holdout() is False
+
+    setup.set_eval_holdout(True)
+    out = build_parser().parse_args(["--eval", "0"])
+    changes = setup.apply_to(out)
+    assert out.eval_holdout == 1
+    assert "eval_holdout: 0 -> 1" in changes
+
+    setup.set_eval_holdout(False)
+    changes = setup.apply_to(out)
+    assert out.eval_holdout == 0
+    assert "eval_holdout: 1 -> 0" in changes
+    validate_training_config(out, n_cams=16, n_train=16, n_test=0)
+
+
 class _KeyEvent:
     """Minimal stand-in for ``spy.KeyboardEvent`` (no window/device needed)."""
 

@@ -388,6 +388,11 @@ def configuration_section(panel: Panel, view: View, setup: TrainingSetup, *,
                                visible=lambda: available() and show_all()):
                 for setting in settings:
                     _setting_widget(panel, view, setup, setting)
+                if group_key == "eval":
+                    panel.checkbox("  Hold out test views (1-in-8)",
+                                   setup.get_eval_holdout, setup.set_eval_holdout,
+                                   enabled=lambda: view.can_configure)
+                    note(panel, "Uncheck to train on 100% of cameras (--eval 0).", lines=2)
 
 
 def _resolution_section(panel: Panel, view: View, setup: TrainingSetup,

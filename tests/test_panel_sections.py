@@ -505,8 +505,8 @@ def test_every_editable_parameter_is_offered_exactly_once() -> None:
     panel, _, _ = build(session, "configuration")
     controls = [w for w in panel.widgets
                 if w.kind in ("combo", "checkbox", "drag_int", "drag_float")]
-    # +1 for disclosure checkbox, +1 Downsample combo, +2 force width/height drag_ints.
-    assert len(controls) == len(SETTINGS) + 4
+    # +1 disclosure, +1 Downsample combo, +2 force width/height drag_ints, +1 eval holdout checkbox.
+    assert len(controls) == len(SETTINGS) + 5
 
 
 def test_every_parameter_says_what_it_does() -> None:
@@ -561,6 +561,12 @@ def test_fork_quick_controls_and_optional_input_pickers() -> None:
     res = next(w for w in panel.of("section") if w.label.startswith("RESOLUTION"))
     assert res.shown
     assert session.setup.resolution_summary() == "1x"
+
+    holdout = panel.only("checkbox", label="  Hold out test views (1-in-8)")
+    assert holdout.shown and holdout.enabled
+    assert session.setup.get_eval_holdout() is True
+    holdout.change(False)
+    assert session.setup.get_eval_holdout() is False
 
 
 def test_a_parameter_edit_updates_the_next_run() -> None:

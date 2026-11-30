@@ -646,6 +646,7 @@ class TrainingSetup:
         self._downsample: int | None = None
         self._width: int = 0
         self._height: int = 0
+        self._eval_holdout: bool = True
         if values:
             for dest, value in values.items():
                 self.set(dest, value)
@@ -666,7 +667,17 @@ class TrainingSetup:
             setup._downsample = None if raw_ds is None else int(raw_ds)
             setup._width = max(0, min(16384, int(raw_w))) if raw_w else 0
             setup._height = max(0, min(16384, int(raw_h))) if raw_h else 0
+            setup._eval_holdout = bool(getattr(args, "eval_holdout", 1))
         return setup
+
+    def get_eval_holdout(self) -> bool:
+        with self._lock:
+            return self._eval_holdout
+
+    def set_eval_holdout(self, enabled: bool) -> bool:
+        with self._lock:
+            self._eval_holdout = bool(enabled)
+            return self._eval_holdout
 
     @staticmethod
     def downsample_labels() -> list[str]:
@@ -831,4 +842,9 @@ class TrainingSetup:
             if old_dim != new_dim:
                 changes.append(f"{dim_key}: {old_dim or 'auto'} -> {new_dim or 'auto'}")
             setattr(args, dim_key, new_dim)
+        new_holdout = 1 if self.get_eval_holdout() else 0
+        old_holdout = getattr(args, "eval_holdout", 1)
+        if old_holdout != new_holdout:
+            changes.append(f"eval_holdout: {old_holdout} -> {new_holdout}")
+        setattr(args, "eval_holdout", new_holdout)
         return changes

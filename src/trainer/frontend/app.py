@@ -589,9 +589,10 @@ class TrainingApplication:
             len(scene.train_indices) * scene.width * scene.height
             * (4 + (8 if structure else 0)))
 
-        from trainer.config.resolve import geometry_config
+        from trainer.config.resolve import geometry_config, photometric_config
         geometry = geometry_config(args)
-        photometric = self._config.photometric
+        cfg = getattr(self, "_config", None)
+        photometric = cfg.photometric if cfg is not None else photometric_config(args)
 
         def cost(capacity: int) -> int:
             shape = {"max_splats": capacity, "width": scene.width,
@@ -599,7 +600,8 @@ class TrainingApplication:
             total = estimate_pipeline_bytes(
                 module, structure_aware=structure, max_sort_pairs=args.max_sort_pairs,
                 geometry_config=geometry, photometric_config=photometric,
-                num_frames=scene.camera_count, num_lenses=scene.num_lenses, **shape)
+                num_frames=getattr(scene, "camera_count", len(scene.train_indices)),
+                num_lenses=getattr(scene, "num_lenses", 1), **shape)
             if not args.no_viewer:
                 total += estimate_pipeline_bytes(module, viewer_only=True, **shape)
             return total + target_bytes

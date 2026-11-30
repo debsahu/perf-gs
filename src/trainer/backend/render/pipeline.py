@@ -431,6 +431,7 @@ class TrainingPipeline:
                     lens_idx=pv.lens_idx,
                     uv_rect=pv.uv_rect,
                     principal_uv=pv.principal_uv,
+                    step_number=pv.step_number,
                 )
         else:
             rendered = self.buffers.raster.output_image

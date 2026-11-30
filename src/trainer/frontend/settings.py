@@ -12,6 +12,8 @@ from typing import Any
 from trainer.config.config import (
     QUALITY_STEPS,
     CompositorConfig,
+    RasterConfig,
+    RegularizationConfig,
     ScheduleConfig,
     ShaderSpecialization,
     StbnConfig,
@@ -30,6 +32,9 @@ GROUPS: tuple[tuple[str, str], ...] = (
     ("densify", "DENSIFICATION"),
     ("loss", "LOSS"),
     ("appearance", "APPEARANCE"),
+    ("floater", "FLOATER SUPPRESSION"),
+    ("geometry", "GEOMETRY PRIORS"),
+    ("fisheye", "FISHEYE & MASKS"),
     ("perf", "PERFORMANCE"),
     ("eval", "EVALUATION"),
     ("stream", "VIEWER STREAM"),
@@ -117,6 +122,71 @@ PRESETS: dict[str, dict[str, Any]] = {
 }
 PRESETS["quality+"] = {**PRESETS["quality"], "iters": 0}
 
+FLOATER_SUPPRESSION = "floater_suppression"
+FLOATER_SUPPRESSION_PRESETS: dict[str, dict[str, Any]] = {
+    "none": {},
+    "med": {
+        "opacity_reg": 0.008,
+        "scale_reg": 0.005,
+        "needle_reg": 0.2,
+        "needle_ratio": 8.0,
+        "sh_rest_reg": 0.005,
+        "mip_kernel_size": 0.05,
+        "sad_tau_split": 0.50,
+        "z_near_cull": 0.15,
+        "prune_scale3d": 0.15,
+        "prune_blend_weight": 0.25,
+        "prune_cam_clearance": 0.09,
+        "prune_min_views": 3,
+        "prune_haze_ang": 0.035,
+        "prune_haze_opacity": 0.35,
+        "prune_max_ang": 0.08,
+        "floater_prune_min_opacity": 0.02,
+        "final_prune_opacity": 0.02,
+        "flatten_loss_weight": 0.2,
+    },
+    "strong": {
+        "opacity_reg": 0.10,
+        "scale_reg": 0.015,
+        "needle_reg": 1.0,
+        "needle_ratio": 4.0,
+        "sh_rest_reg": 0.01,
+        "z_near_cull": 0.15,
+        "prune_scale3d": 0.15,
+        "prune_blend_weight": 0.3,
+        "prune_cam_clearance": 0.09,
+        "prune_min_views": 3,
+        "prune_haze_ang": 0.035,
+        "prune_haze_opacity": 0.35,
+        "prune_max_ang": 0.08,
+        "floater_prune_min_opacity": 0.02,
+        "final_prune_opacity": 0.02,
+        "flatten_loss_weight": 1.0,
+    },
+}
+
+FLOATER_SUPPRESSION_NORMAL_PRIORS: dict[str, dict[str, Any]] = {
+    "none": {},
+    "med": {"normal_loss_weight": 0.04, "depth_normal_weight": 0.02},
+    "strong": {"normal_loss_weight": 0.15, "depth_normal_weight": 0.05},
+}
+
+OPTIONAL_PATHS: tuple[str, ...] = ("init_ply", "masks", "normal_dir", "depth_dir")
+DOWNSAMPLE_CHOICES: tuple[tuple[str, int | None], ...] = (
+    ("auto (4x / 2x indoor)", None),
+    ("1x (full)", 1),
+    ("2x (half)", 2),
+    ("4x (quarter)", 4),
+)
+
+
+def floater_suppression_values(mode: str, *, has_normal_dir: bool = False) -> dict[str, Any]:
+    """Return the knob bundle for --floater-suppression {none,med,strong}."""
+    values = dict(FLOATER_SUPPRESSION_PRESETS[mode])
+    if has_normal_dir:
+        values.update(FLOATER_SUPPRESSION_NORMAL_PRIORS[mode])
+    return values
+
 
 SETTINGS: tuple[Setting, ...] = (
     Setting(PRESET, "preset", "perf", str, default="balanced", choices=tuple(PRESETS),
@@ -175,6 +245,11 @@ SETTINGS: tuple[Setting, ...] = (
             about="After growth, keep the splats whose removal changes the training images most. "
                   "1 keeps them all.",
             minimum=0.01, maximum=1.0, speed=0.01, fmt="%.2f"),
+    Setting("sad_tau_split", "SAD split ratio threshold", "densify", float, default=0.64,
+            about="Fraction of high-frequency views required before SAD-GS splits a splat.",
+            help="SAD split_ratio_threshold: split if high_ratio (fraction of views "
+                 "with scalar eta>1) exceeds this AND the gradient is high (SADGS 0.8)",
+            minimum=0.05, maximum=1.0, speed=0.01, fmt="%.2f"),
     Setting("lambda_ssim", "SSIM weight", "loss", float, default=0.3,
             about="Weight of the structural-similarity (SSIM) term in the loss; the "
                   "rest is per-pixel error.",
@@ -218,6 +293,159 @@ SETTINGS: tuple[Setting, ...] = (
                  "differentiable opacity compensation. Targets the high-frequency "
                  "detail gap vs SADGS (which uses the same 3D filter). Default on; "
                  "pass --no-mip-splatting for the bit-identical vanilla renderer."),
+    Setting("mip_kernel_size", "Mip 2D filter kernel", "appearance", float, default=0.1,
+            about="2D anti-aliasing filter dilation; smaller values sharpen foliage and fine details.",
+            help="Mip-Splatting 2D low-pass dilation (mip canonical 0.1). Only used "
+                 "with --mip-splatting; vanilla uses 0.3 with no compensation.",
+            minimum=0.01, maximum=1.0, speed=0.005, fmt="%.3f"),
+    Setting("mip_max_focal", "Mip max focal cap", "appearance", float, default=0.0,
+            about="Caps effective focal length for Mip 3D smoothing on very high-resolution images.",
+            help="Cap focal length used for Mip-Splatting 3D filter (0 = auto). Prevents 48MP filter collapse into sensor noise.",
+            minimum=0.0, maximum=20_000.0, speed=50.0, fmt="%.0f", note="0 = auto"),
+    Setting("appearance_mode", "appearance compensation", "appearance", str, default="none",
+            choices=("none", "ppisp", "bilateral_grid", "bilateral_ppisp", "ppisp_bilateral"),
+            about="Per-view/lens exposure, WB, & tone compensation (ppisp_bilateral = Spirula chain); PLY stays neutral.",
+            help="photometric appearance model: none (default), ppisp, bilateral_grid, "
+                 "bilateral_ppisp (9-ch linear-light PPISP grid), or ppisp_bilateral "
+                 "(global zero-mean PPISP chained into a residual 9-ch PPISP bilateral grid)"),
+    Setting("appearance_start_iter", "appearance start iter", "appearance", int, default=500,
+            about="First training iteration to activate photometric appearance compensation.",
+            help="first training iteration to activate photometric appearance (default 500)",
+            minimum=0, maximum=200_000, speed=25),
+    Setting("bilateral_delay_iters", "chained grid delay iters", "appearance", int, default=500,
+            about="Steps after appearance start before the residual bilateral grid activates in ppisp_bilateral.",
+            help="iterations after --appearance-start-iter before Stage 2 residual bilateral grid "
+                 "activates in ppisp_bilateral mode (default 500)",
+            minimum=0, maximum=50_000, speed=25),
+    Setting("ppisp_reg_weight", "PPISP reg weight", "appearance", float, default=0.01,
+            about="Zero-mean anchoring & smoothness regularization weight for PPISP.",
+            help="regularization weight for ppisp parameters (default 0.01)",
+            minimum=0.0, maximum=1.0, speed=0.001, fmt="%.4f"),
+    Setting("bilateral_tv_weight", "bilateral 3D TV weight", "appearance", float, default=0.05,
+            about="3D total-variation spatial/luma smoothness weight for bilateral_grid.",
+            help="3D total variation smoothness weight for bilateral_grid (default 0.05)",
+            minimum=0.0, maximum=2.0, speed=0.005, fmt="%.3f"),
+    Setting("bilateral_id_weight", "bilateral identity weight", "appearance", float, default=0.01,
+            about="Pulls bilateral grid affine transforms toward identity.",
+            help="identity regularization weight for bilateral_grid (default 0.01)",
+            minimum=0.0, maximum=1.0, speed=0.001, fmt="%.4f"),
+
+    Setting(FLOATER_SUPPRESSION, "floater suppression", "floater", str, default="none",
+            choices=("none", "med", "strong"),
+            about="Preset bundle for anti-floater regularization & geometric pruning: "
+                  "med clears haze/floaters while keeping detail; strong cleans more aggressively.",
+            help="anti-floater regularization and geometric pruning preset: "
+                 "none (default, all off), med (balanced haze/near-camera removal "
+                 "preserving fine detail), or strong (aggressive cleanup). "
+                 "Adds matched normal/depth-normal weights when --normal-dir is set. "
+                 "Explicit CLI flags override preset values."),
+    Setting("opacity_reg", "opacity reg weight", "floater", float,
+            default=RegularizationConfig.opacity_weight,
+            about="FP32 per-splat opacity decay inside Adam; suppresses faint semi-transparent floaters.",
+            help="FP32 per-splat-mean opacity regularization weight applied inside adamStep "
+                 "(breaking change vs earlier int64/per-pixel path: roughly WxH stronger; "
+                 "typical values 0.05-0.25). Default 0 = off.",
+            minimum=0.0, maximum=1.0, speed=0.001, fmt="%.4f", note="0 = off"),
+    Setting("scale_reg", "scale reg weight", "floater", float,
+            default=RegularizationConfig.scale_weight,
+            about="FP32 per-splat scale decay inside Adam; discourages oversized background blobs.",
+            help="FP32 per-splat-mean scale regularization weight applied inside adamStep "
+                 "(breaking change vs earlier int64/per-pixel path: roughly WxH stronger). "
+                 "Default 0 = off.",
+            minimum=0.0, maximum=1.0, speed=0.001, fmt="%.4f", note="0 = off"),
+    Setting("needle_reg", "needle aspect reg", "floater", float,
+            default=RegularizationConfig.needle_weight,
+            about="Hinge penalty on hairline spikes without crushing flat surfels.",
+            help="1D needle aspect-ratio hinge weight on s_max / s_mid > --needle-ratio "
+                 "(penalizes hairline needles without crushing flat surfels). Default 0 = off.",
+            minimum=0.0, maximum=10.0, speed=0.05, fmt="%.2f", note="0 = off"),
+    Setting("needle_ratio", "needle max aspect ratio", "floater", float,
+            default=RegularizationConfig.needle_ratio,
+            about="Aspect ratio s_max / s_mid above which needle regularization activates.",
+            help="threshold s_max / s_mid above which --needle-reg activates (default 10.0).",
+            minimum=1.0, maximum=50.0, speed=0.2, fmt="%.1f"),
+    Setting("sh_rest_reg", "SH rest L2 weight", "floater", float,
+            default=RegularizationConfig.sh_rest_weight,
+            about="L2 decay on view-dependent SH bands 1-3 to curb colour shimmering.",
+            help="FP32 L2 decay weight on higher-order SH bands (1-3). Default 0 = off.",
+            minimum=0.0, maximum=1.0, speed=0.001, fmt="%.4f", note="0 = off"),
+    Setting("z_near_cull", "near depth cull", "floater", float,
+            default=RasterConfig.z_near_cull,
+            about="Minimum view-space depth kept during projection; trims camera-hugging floaters.",
+            help="view-space depth floor for bin cull; raise for scenes "
+                 "where points can land near a camera pose (e.g. 0.2)",
+            minimum=0.001, maximum=5.0, speed=0.005, fmt="%.3f"),
+    Setting("prune_scale3d", "max 3D scale / extent", "floater", float, default=1.0,
+            about="Prune splats whose max 3D scale exceeds this fraction of scene extent after reset.",
+            help="prune splats whose max 3D scale exceeds this * scene_extent "
+                 "(gsplat prune_scale3d). Only active after the first opacity reset.",
+            minimum=0.01, maximum=5.0, speed=0.01, fmt="%.2f"),
+    Setting("prune_cam_clearance", "camera clearance prune", "floater", float, default=0.0,
+            about="Prune splats closer than this fraction of scene extent to any camera center.",
+            help="prune splats closer than this fraction of scene_extent to any training camera center (0 = off).",
+            minimum=0.0, maximum=2.0, speed=0.005, fmt="%.3f", note="0 = off"),
+    Setting("prune_min_views", "min visibility views", "floater", int, default=0,
+            about="Prune post-densify splats observed in fewer than N training views.",
+            help="prune splats visible in fewer than N training views during post-densify floater prune (0 = off).",
+            minimum=0, maximum=50, speed=1, note="0 = off"),
+    Setting("prune_haze_ang", "haze angular size cap", "floater", float, default=0.0,
+            about="Prune low-opacity haze splats whose angular ratio s_max / dist exceeds this.",
+            help="prune low-opacity haze splats with s_max / min_cam_dist above this threshold (0 = off).",
+            minimum=0.0, maximum=1.0, speed=0.002, fmt="%.3f", note="0 = off"),
+    Setting("prune_haze_opacity", "haze opacity ceiling", "floater", float, default=0.35,
+            about="Opacity ceiling below which haze angular pruning applies.",
+            help="opacity ceiling for --prune-haze-ang haze removal (default 0.35).",
+            minimum=0.01, maximum=1.0, speed=0.01, fmt="%.2f"),
+    Setting("prune_max_ang", "hard angular size cap", "floater", float, default=0.0,
+            about="Prune any splat whose s_max / min_cam_dist exceeds this regardless of opacity.",
+            help="prune any splat with s_max / min_cam_dist above this threshold regardless of opacity (0 = off).",
+            minimum=0.0, maximum=1.0, speed=0.002, fmt="%.3f", note="0 = off"),
+    Setting("floater_prune_min_opacity", "in-loop opacity floor", "floater", float, default=0.0,
+            about="Extra opacity floor applied during in-loop floater cleanup while healing steps remain.",
+            help="in-loop floater prune opacity floor while healing steps remain (0 = off).",
+            minimum=0.0, maximum=0.5, speed=0.002, fmt="%.3f", note="0 = off"),
+    Setting("final_prune_opacity", "final opacity floor", "floater", float, default=0.0,
+            about="Final opacity floor prune after training before eval and PLY export.",
+            help="final opacity floor prune after training loop before eval/PLY export (0 = off).",
+            minimum=0.0, maximum=0.5, speed=0.002, fmt="%.3f", note="0 = off"),
+
+    Setting("normal_encoding", "normal map encoding", "geometry", str, default="gray128",
+            choices=("gray128", "spirula"),
+            about="8-bit normal PNG decoding convention: gray128 (mid-grey invalid) or spirula (black invalid).",
+            help="8-bit normal PNGs: gray128 = code 128 decodes to 0, (128,128,128) invalid; "
+                 "spirula = same map, black (0,0,0) invalid. Default gray128."),
+    Setting("normal_loss_weight", "normal prior weight", "geometry", float, default=0.0,
+            about="Supervision weight against normal prior maps (requires a normal folder).",
+            help="normal prior loss weight (needs --normal-dir). Default 0 = off.",
+            minimum=0.0, maximum=2.0, speed=0.01, fmt="%.3f", note="needs normal folder"),
+    Setting("depth_loss_weight", "depth prior weight", "geometry", float, default=0.0,
+            about="Supervision weight against depth prior maps (requires a depth folder).",
+            help="depth prior loss weight (needs --depth-dir). Default 0 = off.",
+            minimum=0.0, maximum=5.0, speed=0.02, fmt="%.3f", note="needs depth folder"),
+    Setting("depth_normal_weight", "depth-normal consistency", "geometry", float, default=0.0,
+            about="Aligns rendered splat normals with gradients of rendered depth (needs no prior).",
+            help="depth-normal consistency weight: rendered normal vs the normal of the rendered "
+                 "depth. Needs no prior. Default 0 = off.",
+            minimum=0.0, maximum=1.0, speed=0.005, fmt="%.3f", note="0 = off"),
+    Setting("flatten_loss_weight", "disc flatten weight", "geometry", float, default=0.0,
+            about="Shrinks each splat's thinnest axis toward flat surfels (needs no prior).",
+            help="mean of each splat's smallest scale (metres): pushes splats toward discs. "
+                 "Needs no prior. Default 0 = off.",
+            minimum=0.0, maximum=5.0, speed=0.02, fmt="%.2f", note="0 = off"),
+
+    Setting("auto_fisheye_mask", "auto fisheye mask", "fisheye", bool, default=True,
+            about="Detects unilluminated corners/bezels on fisheye lenses when no mask folder is given."),
+    Setting("fisheye_mask_margin", "fisheye mask trim margin", "fisheye", float, default=0.09,
+            about="Inward radial margin from detected fisheye border to trim outer lens flare/bezel.",
+            help="inward radial vignette margin as a fraction of lens radius for --auto-fisheye-mask (default 0.09)",
+            minimum=0.0, maximum=0.49, speed=0.005, fmt="%.3f"),
+    Setting("fisheye_mask_fov", "fisheye FoV cutoff (deg)", "fisheye", float, default=0.0,
+            about="Optional angular field-of-view mask limit in degrees; 0 uses detected geometry.",
+            help="optional optical FoV cutoff in degrees for --auto-fisheye-mask (0 = geometric/detected limit)",
+            minimum=0.0, maximum=360.0, speed=1.0, fmt="%.1f", note="0 = auto"),
+    Setting("invert_masks", "invert masks (255 = drop)", "fisheye", bool, default=False,
+            about="Treat 255 as dropped pixels and 0 as kept pixels in custom --masks files.",
+            help="the --masks files use 255 = drop (0 = keep)"),
     Setting("extinction_hardness", "extinction hardness k", "perf", float,
             about="Above 1, each splat hides more of what is behind it, so rendering "
                   "stops sooner: faster, at some loss of quality.",
@@ -354,6 +582,14 @@ SETTINGS: tuple[Setting, ...] = (
             help="Run an evaluation sweep on the last step. Off by default. "
                  "Individual metric flags also opt in. --no-evaluation disables sweeps, "
                  "held-out reports and final metrics."),
+    Setting("eval_fit_appearance", "fit appearance on eval", "eval", bool, default=False,
+            about="During --run-report, optimize per-view appearance on held-out views and report both metrics.",
+            help="during --run-report evaluation, fit per-frame appearance on held-out "
+                 "views (splats & lens frozen) and report fitted metrics alongside raw metrics"),
+    Setting("eval_fit_iters", "eval fit iters", "eval", int, default=100,
+            about="Optimization steps per held-out view when fitting evaluation appearance.",
+            help="number of optimization steps per held-out view for --eval-fit-appearance (default 100)",
+            minimum=1, maximum=1_000, speed=5),
     Setting("stream_every", "snapshot every N iters", "stream", int, default=10,
             about="How often this viewer gets a fresh copy of the splats while training.",
             help="push a gaussian snapshot to the in-process viewer every "
@@ -406,6 +642,11 @@ class TrainingSetup:
     def __init__(self, values: dict[str, Any] | None = None) -> None:
         self._lock = threading.Lock()
         self._values: dict[str, Any] = {s.setting_name: s.coerce(s.default) for s in SETTINGS}
+        self._paths: dict[str, str | None] = {key: None for key in OPTIONAL_PATHS}
+        self._downsample: int | None = None
+        self._width: int = 0
+        self._height: int = 0
+        self._eval_holdout: bool = True
         if values:
             for dest, value in values.items():
                 self.set(dest, value)
@@ -415,11 +656,115 @@ class TrainingSetup:
         setup = cls()
         for setting in SETTINGS:
             setup.set(setting.setting_name, getattr(args, setting.setting_name))
+        for key in OPTIONAL_PATHS:
+            raw = getattr(args, key, None)
+            with setup._lock:
+                setup._paths[key] = str(raw).strip() if raw and str(raw).strip() else None
+        raw_ds = getattr(args, "downsample", None)
+        raw_w = getattr(args, "width", None)
+        raw_h = getattr(args, "height", None)
+        with setup._lock:
+            setup._downsample = None if raw_ds is None else int(raw_ds)
+            setup._width = max(0, min(16384, int(raw_w))) if raw_w else 0
+            setup._height = max(0, min(16384, int(raw_h))) if raw_h else 0
+            setup._eval_holdout = bool(getattr(args, "eval_holdout", 1))
         return setup
+
+    def get_eval_holdout(self) -> bool:
+        with self._lock:
+            return self._eval_holdout
+
+    def set_eval_holdout(self, enabled: bool) -> bool:
+        with self._lock:
+            self._eval_holdout = bool(enabled)
+            return self._eval_holdout
+
+    @staticmethod
+    def downsample_labels() -> list[str]:
+        return [label for label, _ in DOWNSAMPLE_CHOICES]
+
+    def get_downsample(self) -> int | None:
+        with self._lock:
+            return self._downsample
+
+    def downsample_index(self) -> int:
+        val = self.get_downsample()
+        for i, (_, factor) in enumerate(DOWNSAMPLE_CHOICES):
+            if factor == val:
+                return i
+        return 0
+
+    def set_downsample_index(self, index: int) -> int | None:
+        _, factor = DOWNSAMPLE_CHOICES[int(index) % len(DOWNSAMPLE_CHOICES)]
+        with self._lock:
+            self._downsample = factor
+        return factor
+
+    def get_width(self) -> int:
+        with self._lock:
+            return self._width
+
+    def set_width(self, value: int) -> int:
+        clamped = max(0, min(16384, int(value)))
+        with self._lock:
+            self._width = clamped
+        return clamped
+
+    def get_height(self) -> int:
+        with self._lock:
+            return self._height
+
+    def set_height(self, value: int) -> int:
+        clamped = max(0, min(16384, int(value)))
+        with self._lock:
+            self._height = clamped
+        return clamped
+
+    def resolution_summary(self) -> str:
+        w, h, ds = self.get_width(), self.get_height(), self.get_downsample()
+        if w > 0 or h > 0:
+            w_str = str(w) if w > 0 else "auto"
+            h_str = str(h) if h > 0 else "auto"
+            return f"{w_str}x{h_str}"
+        return f"{ds}x" if ds is not None else "auto"
 
     def get(self, dest: str) -> Any:
         with self._lock:
             return self._values[dest]
+
+    def get_path(self, dest: str) -> str | None:
+        if dest not in OPTIONAL_PATHS:
+            raise KeyError(f"Unknown optional path {dest!r}")
+        with self._lock:
+            return self._paths[dest]
+
+    def set_path(self, dest: str, path: str | None) -> str | None:
+        """Store or clear an optional file/folder path and sync coupled geometry/mask weights."""
+        if dest not in OPTIONAL_PATHS:
+            raise KeyError(f"Unknown optional path {dest!r}")
+        normalized = str(path).strip() if path and str(path).strip() else None
+        with self._lock:
+            self._paths[dest] = normalized
+            if dest == "normal_dir":
+                mode = str(self._values[FLOATER_SUPPRESSION])
+                if normalized is not None:
+                    if mode != "none":
+                        for key, val in FLOATER_SUPPRESSION_NORMAL_PRIORS[mode].items():
+                            self._values[key] = SETTINGS_MAP[key].coerce(val)
+                    elif self._values["normal_loss_weight"] <= 0.0:
+                        self._values["normal_loss_weight"] = SETTINGS_MAP["normal_loss_weight"].coerce(0.1)
+                else:
+                    self._values["normal_loss_weight"] = 0.0
+                    self._values["depth_normal_weight"] = 0.0
+            elif dest == "depth_dir":
+                if normalized is not None:
+                    if self._values["depth_loss_weight"] <= 0.0:
+                        self._values["depth_loss_weight"] = SETTINGS_MAP["depth_loss_weight"].coerce(1.0)
+                else:
+                    self._values["depth_loss_weight"] = 0.0
+            elif dest == "masks" and normalized is None:
+                self._values["invert_masks"] = False
+        return normalized
 
     def set(self, dest: str, value: Any) -> Any:
         """Store a coerced value (out-of-range input is clamped, never rejected)."""
@@ -442,11 +787,32 @@ class TrainingSetup:
         if dest == PRESET:
             for key, preset_value in preset_values(value).items():
                 self.set(key, preset_value)
+            mode = str(self.get(FLOATER_SUPPRESSION))
+            if mode != "none":
+                has_normal = bool(self.get_path("normal_dir"))
+                for key, fs_val in floater_suppression_values(mode, has_normal_dir=has_normal).items():
+                    self.set(key, fs_val)
+        elif dest == FLOATER_SUPPRESSION:
+            has_normal = bool(self.get_path("normal_dir"))
+            base_preset = preset_values(self.get(PRESET))
+            touched = {k for bundle in FLOATER_SUPPRESSION_PRESETS.values() for k in bundle}
+            touched.update(k for bundle in FLOATER_SUPPRESSION_NORMAL_PRIORS.values() for k in bundle)
+            for key in touched:
+                restored = base_preset.get(key, SETTINGS_MAP[key].default)
+                self.set(key, restored)
+            for key, fs_val in floater_suppression_values(value, has_normal_dir=has_normal).items():
+                self.set(key, fs_val)
+            if value == "none" and has_normal and self.get("normal_loss_weight") <= 0.0:
+                self.set("normal_loss_weight", 0.1)
         return value
 
     def values(self) -> dict[str, Any]:
         with self._lock:
             return dict(self._values)
+
+    def paths(self) -> dict[str, str | None]:
+        with self._lock:
+            return dict(self._paths)
 
     def apply_to(self, args: Any) -> list[str]:
         changes: list[str] = []
@@ -458,4 +824,27 @@ class TrainingSetup:
                                f"{setting.display(old) if old is not None else '-'}"
                                f" -> {setting.display(new)}")
             setattr(args, setting.setting_name, new)
+        for key in OPTIONAL_PATHS:
+            new_path = self.get_path(key)
+            old_path = getattr(args, key, None)
+            if old_path != new_path:
+                changes.append(f"{key}: {old_path or '-'} -> {new_path or '-'}")
+            setattr(args, key, new_path)
+        new_ds = self.get_downsample()
+        old_ds = getattr(args, "downsample", None)
+        if old_ds != new_ds:
+            changes.append(f"downsample: {old_ds if old_ds is not None else 'auto'} -> "
+                           f"{new_ds if new_ds is not None else 'auto'}")
+        setattr(args, "downsample", new_ds)
+        for dim_key, new_dim in (("width", self.get_width() or None),
+                                 ("height", self.get_height() or None)):
+            old_dim = getattr(args, dim_key, None)
+            if old_dim != new_dim:
+                changes.append(f"{dim_key}: {old_dim or 'auto'} -> {new_dim or 'auto'}")
+            setattr(args, dim_key, new_dim)
+        new_holdout = 1 if self.get_eval_holdout() else 0
+        old_holdout = getattr(args, "eval_holdout", 1)
+        if old_holdout != new_holdout:
+            changes.append(f"eval_holdout: {old_holdout} -> {new_holdout}")
+        setattr(args, "eval_holdout", new_holdout)
         return changes

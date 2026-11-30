@@ -193,8 +193,9 @@ class BilateralGridAppearance:
         uv_rect: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
         principal_uv: tuple[float, float] = (0.5, 0.5),
         use_scratch: bool = False,
+        step_number: int | None = None,
     ) -> None:
-        del lens_idx, principal_uv
+        del lens_idx, principal_uv, step_number
         slot = self._resolve_slot(frame_idx, use_scratch)
         with self._commands.marker_group("bilateral_forward"):
             self._commands.dispatch(

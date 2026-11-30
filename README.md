@@ -196,21 +196,24 @@ Per-view and per-lens photometric compensation during training (`--appearance-mo
 
 | flag | default | what it does |
 |---|---|---|
-| `--appearance-mode` | `none` | photometric appearance model: `none`, `ppisp`, or `bilateral_grid` |
+| `--appearance-mode` | `none` | photometric appearance model: `none`, `ppisp`, `bilateral_grid`, `bilateral_ppisp`, or `ppisp_bilateral` |
 | `--appearance-start-iter` | `500` | first training step to enable photometric appearance |
+| `--bilateral-delay-iters` | `500` | delay after `--appearance-start-iter` before Stage 2 residual bilateral grid activates in `ppisp_bilateral` |
 | `--appearance-lr` | auto | learning rate for appearance parameters (defaults to model-specific schedule) |
 | `--bilateral-grid-shape` | `16,16,8` | 3D bilateral grid dimensions `W,H,L` (each `> 1`) |
-| `--bilateral-tv-weight` | `0.05` | 3D total-variation smoothness regularization weight (`bilateral_grid`) |
-| `--bilateral-id-weight` | `0.01` | identity regularization weight (`bilateral_grid`) |
-| `--ppisp-reg-weight` | `0.01` | parameter regularization weight (`ppisp`) |
+| `--bilateral-tv-weight` | `0.05` | 3D total-variation smoothness regularization weight (`bilateral_*`) |
+| `--bilateral-id-weight` | `0.01` | identity regularization weight (`bilateral_*`) |
+| `--ppisp-reg-weight` | `0.01` | parameter regularization weight (`ppisp` / `ppisp_bilateral`) |
 | `--eval-fit-appearance` | `false` | during `--run-report`, fit per-frame appearance on held-out views (splats & lens frozen) and report `*_appearance_fitted` alongside raw metrics |
 | `--eval-fit-iters` | `100` | optimization steps per held-out view when `--eval-fit-appearance` is enabled |
 
 - **`ppisp`** models per-frame exposure + `3×3` white balance and per-COLMAP-`camera_id` radial vignetting + C1 monotonic CRF in linear light with zero-mean anchoring, using a zero-atomic 2-pass FP32 workgroup reduction (`shaders/appearance/ppisp.slang`). Parameter and active-gradient buffers stay under `2 MiB` even across thousands of views.
 - **`bilateral_grid`** fits per-frame `W×H×L` `3×4` RGB affine grids indexed by `(u, v, luma)` with exact luminance-guidance backward derivatives, 3D TV + identity regularization, and `groupshared` tile reduction + lock-free 32-bit FP32 CAS (`InterlockedCompareExchange`) into an `O(1)` active-frame gradient buffer (`shaders/appearance/bilateral_grid.slang`).
+- **`bilateral_ppisp`** fits per-frame `W×H×L` **9-channel** linear-light PPISP grids (exposure + traceless `3×3` white balance per voxel, `shaders/appearance/bilateral_ppisp.slang`) — guaranteeing strict `0 → 0` black preservation with 25% less grid memory than 12-channel affine grids.
+- **`ppisp_bilateral`** chains global zero-mean `ppisp` (exposure + WB only, warming up at `--appearance-start-iter`) into a residual 9-channel `bilateral_ppisp` grid (`bilateral_delay_iters` later) to prevent global-vs-local gauge fighting.
 
 ```bash
-python -m trainer.frontend.app --scene SCENE --appearance-mode ppisp --appearance-start-iter 500
+python -m trainer.frontend.app --scene SCENE --appearance-mode ppisp_bilateral --appearance-start-iter 500
 ```
 
 ### In-loop geometric floater pruning & presets
@@ -257,7 +260,8 @@ Masked-out pixels contribute no color/SSIM gradient and do not drive densificati
 
 ### Apple Silicon / MoltenVK, deterministic densification & memory guards
 
-- **MoltenVK 64-bit atomics & macOS live viewer:** Emulates full-range `I64Atomic` with split `2×32`-bit carry adds (avoiding 32-bit fixed-point saturation) and runs the live viewer on the main thread with training on a worker thread for macOS AppKit compatibility.
+- **Apple Silicon / MoltenVK & live viewer:** Emulates full-range `I64Atomic` with split `2×32`-bit carry adds (avoiding 32-bit fixed-point saturation) and runs the live viewer on the main thread with training on a worker thread for macOS AppKit compatibility.
+- **Interactive Hub GUI (`--hub`):** Exposes `--appearance-mode` (including `ppisp_bilateral` and `bilateral_ppisp`), `--floater-suppression`, and `Downsample` directly beside `Preset` and `Iterations`, with full controls for resolution overrides (`--width` / `--height`), regularization, geometric floater pruning, fisheye auto-masking, geometry priors, eval appearance fitting, and file/folder pickers for optional `--init-ply`, `--masks`, `--normal-dir`, and `--depth-dir` inputs under *Advanced training settings*.
 - **Deterministic densification:** Prefix-sum child slot allocation replaces atomic reservations, and `--cap-order {hash,index}` (`hash` default) picks a spatially uniform parent subset when hitting `--max-splats`.
 - **Large-scene memory & dispatch guards:** `--image-residency compressed` keeps encoded image files in host RAM (`--target-prefetch`, default `4`), training targets stay `uint8`, storage buffers stay within 4 GiB, raster checkpoints split into 4 GiB chunks (and the viewer writes none), and `--max-sort-pairs` is bounded by device dispatch width.
 

@@ -820,6 +820,14 @@ class Viewer:
             stop=self.request_stop_training,
             export=lambda: self.state.request("export"),
             reveal_export=lambda: self.state.request("reveal"),
+            pick_init_ply=lambda: self.state.request("pick_init_ply"),
+            clear_init_ply=lambda: self.state.request("clear_init_ply"),
+            pick_masks=lambda: self.state.request("pick_masks"),
+            clear_masks=lambda: self.state.request("clear_masks"),
+            pick_normal_dir=lambda: self.state.request("pick_normal_dir"),
+            clear_normal_dir=lambda: self.state.request("clear_normal_dir"),
+            pick_depth_dir=lambda: self.state.request("pick_depth_dir"),
+            clear_depth_dir=lambda: self.state.request("clear_depth_dir"),
             confirm=lambda: self.state.request("confirm"),
             confirm_alt=lambda: self.state.request("confirm_alt"),
             cancel=lambda: self.state.request("cancel"),
@@ -841,7 +849,8 @@ class Viewer:
             configuration_section(
                 panel, view, self.state.setup,
                 show_all=lambda: view.show_all_config,
-                toggle_all=self.state.toggle_config_detail)
+                toggle_all=self.state.toggle_config_detail,
+                actions=actions)
         loss_section(panel, view)
         def has_scene() -> bool:
             return not self._hub or view.trainable or view.has_result
